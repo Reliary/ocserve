@@ -262,6 +262,10 @@ pub struct Payloads {
     pub command: Vec<serde_json::Value>,
     pub config_providers: serde_json::Value,
     pub provider: serde_json::Value,
+    /// Provider ids with active key credentials in OpenCode 2.x's shared
+    /// credential DB. Internal availability metadata only; keys never cross
+    /// this boundary and this field is not serialized on any route.
+    pub active_credential_providers: Vec<String>,
     pub console: serde_json::Value,
     pub capabilities: serde_json::Value,
     /// shared-config `compaction` section (M6 trigger/knobs).
