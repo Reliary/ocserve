@@ -11,3 +11,4 @@ readme = "README.md"
 description = "SRE metric registry (metric-per-KPI, bounded labels, Prometheus text)"
 
 [dependencies]
+ocserve-store.workspace = true

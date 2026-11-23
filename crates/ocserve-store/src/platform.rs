@@ -503,9 +503,10 @@ pub fn has_posix_shell() -> bool {
 
 /// RSS of a specific pid in bytes.
 ///
-/// Linux reads `/proc/<pid>/status`. macOS and Windows currently return `None`
-/// rather than a wrong number; the sampler already treats `None` as "gauge
-/// absent" (SRE §2). Filling those in is Phase P/W work with a real runner.
+/// Linux reads `/proc/<pid>/status`. macOS uses Mach `task_info` for this
+/// process only; another pid needs task-port privileges and returns `None`.
+/// Windows currently returns `None` rather than a wrong number; the sampler
+/// treats `None` as "gauge absent" (SRE §2). Windows is Phase W work.
 pub fn rss_of_pid(pid: u32) -> Option<i64> {
     if pid == 0 {
         return None;
@@ -522,9 +523,52 @@ pub fn rss_of_pid(pid: u32) -> Option<i64> {
             .ok()
             .map(|kb| kb * 1024)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_rss::rss_of_pid(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
+    }
+}
+
+/// Narrow Darwin FFI seam for the current process's resident size.
+///
+/// `libc` exposes Mach `task_info` as an unsafe raw-pointer API with no safe
+/// wrapper. The crate README documents this as its sole production unsafe module.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_rss {
+    use std::mem::MaybeUninit;
+
+    pub(super) fn rss_of_pid(pid: u32) -> Option<i64> {
+        if pid != std::process::id() {
+            return None;
+        }
+
+        let mut info = MaybeUninit::<libc::mach_task_basic_info>::uninit();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        #[allow(deprecated)]
+        // Safety: `mach_task_self` returns this process's live task port. The
+        // output pointer refers to writable storage of the documented struct
+        // type, and `count` gives its exact word count. We inspect the status
+        // and returned count before reading the initialized structure.
+        let result = unsafe {
+            libc::task_info(
+                libc::mach_task_self(),
+                libc::MACH_TASK_BASIC_INFO,
+                info.as_mut_ptr().cast::<libc::integer_t>(),
+                &mut count,
+            )
+        };
+        if result != libc::KERN_SUCCESS || count != libc::MACH_TASK_BASIC_INFO_COUNT {
+            return None;
+        }
+
+        // Safety: `task_info` returned success and the exact structure size.
+        let resident = unsafe { info.assume_init() }.resident_size;
+        i64::try_from(resident).ok()
     }
 }
 
@@ -726,12 +770,21 @@ mod tests {
     }
 
     #[test]
-    fn rss_of_self_is_positive_on_linux() {
+    fn rss_of_self_is_positive_on_supported_platforms() {
         let got = rss_of_pid(std::process::id());
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(got.is_some_and(|b| b > 0));
         } else {
-            assert_eq!(got, None, "documented: not implemented off Linux yet");
+            assert_eq!(got, None, "RSS is not implemented on this platform");
+        }
+    }
+
+    #[test]
+    fn rss_of_pid_rejects_zero_and_foreign_pids_off_linux() {
+        assert_eq!(rss_of_pid(0), None);
+        if cfg!(target_os = "macos") {
+            // Another process needs task-port privileges: absent, not wrong.
+            assert_eq!(rss_of_pid(1), None);
         }
     }
 

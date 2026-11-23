@@ -333,8 +333,8 @@ discharges `D-MACOS-RUNTIME`: the `forkpty` path spawns, writes, resizes (provin
 `TIOCSWINSZ` constant against `TIOCGWINSZ`), reports exit codes and kills. `platform-check
 (macos-latest)` is now a required check alongside `platform-check (windows-latest)`.
 
-Deliverables: PTY variant; path probe from the darwin freeze binary; RSS via `task_info`
-(behind the existing `rss_bytes()` seam); trim measurement.
+Deliverables: PTY variant; path probe from the darwin freeze binary; current-process RSS via
+Mach `task_info` behind the shared `ocserve_store::platform::rss_of_pid` seam; trim measurement.
 
 **Implemented.** Darwin's libc is missing `ptsname_r`, `TIOCSCTTY` and `TIOCSWINSZ` (verified in
 the crate source), so the Linux open sequence cannot compile there — CI proved it with

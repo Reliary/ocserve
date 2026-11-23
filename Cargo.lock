@@ -1875,6 +1875,9 @@ dependencies = [
 [[package]]
 name = "ocserve-metrics"
 version = "0.7.6"
+dependencies = [
+ "ocserve-store",
+]
 
 [[package]]
 name = "ocserve-plugin"
@@ -1916,6 +1919,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "hex",
+ "libc",
  "parking_lot",
  "rusqlite",
  "serde",

@@ -4,7 +4,7 @@
 //! - PRAGMAs only via `pragma::{create_new,open_writer,open_reader}`
 //! - no connection held across `.await` (enforced by the scoped `Writer` API)
 //! - payloads via `blob::BlobStore`, never as SQLite row payloads > metadata
-#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(not(test), deny(unsafe_code))]
 
 use rusqlite::OptionalExtension;
 use std::path::Path;
