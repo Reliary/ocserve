@@ -54,6 +54,15 @@ const GIT_SAFETY: &[&str] = &[
 /// `diff.external`.
 const DIFF_SAFETY: &[&str] = &["--no-ext-diff", "--no-textconv"];
 
+/// Every git invocation starts here, so the safety flags cannot be left off a
+/// call site. Containment: a vcs walk on a huge worktree is tool work, not
+/// server work.
+fn git_command(dir: &str) -> std::process::Command {
+    let mut cmd = ocserve_store::cgroup::command("git", "tools");
+    cmd.current_dir(dir).args(GIT_SAFETY);
+    cmd
+}
+
 /// `run_git` for a call that needs bytes on stdin (only `git apply`).
 ///
 /// Same `GIT_SAFETY` flags and the same deadline as `run_git`; the difference
@@ -145,11 +154,8 @@ const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn run_git(dir: &str, args: &[&str]) -> Option<(String, i32)> {
     // Containment: a vcs walk on a huge worktree is tool work, not server work.
-    let mut cmd = ocserve_store::cgroup::command("git", "tools");
-    cmd.current_dir(dir)
-        .args(GIT_SAFETY)
-        .args(args)
-        .stdin(std::process::Stdio::null());
+    let mut cmd = git_command(dir);
+    cmd.args(args).stdin(std::process::Stdio::null());
     let label = format!("git {}", args.first().copied().unwrap_or(""));
     let out = match ocserve_store::platform::run_with_deadline(cmd, GIT_DEADLINE, &label) {
         Ok(o) => o,

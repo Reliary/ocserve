@@ -1,9 +1,10 @@
 //! L2 per-component cgroup partition (SRE §5 middle-ground stack).
 //!
 //! Goal: children (plugin sidecar, browser host, MCP servers) get a chosen
-//! ceiling (`kids/memory.max`, default 700M — covers the measured 614M
-//! embedding burst) while main's headroom under the unit `MemoryMax`
-//! becomes a *guarantee* instead of an `oom_score_adj` lottery.
+//! ceiling (`kids/memory.max`, derived from the unit `MemoryMax`: 3/4 of it,
+//! 768M on the shipped 1024M unit; see `cgroup::kids_budget_mb`) while main's
+//! headroom under the unit `MemoryMax` becomes a *guarantee* instead of an
+//! `oom_score_adj` lottery.
 //!
 //! Kernel constraints this encodes (admin-guide/cgroup-v2 §No Internal
 //! Process Constraint): a non-root cgroup with processes cannot enable
@@ -479,7 +480,8 @@ fn log_budget(root: &Path, kids: &Path, kids_mb: u64) {
     let class_caps: Vec<String> = ocserve_store::cgroup::LEAVES
         .iter()
         .map(|n| {
-            let p = ocserve_store::cgroup::leaf_policy(n);
+            // The caps actually enforced: tools depends on the kids budget.
+            let p = ocserve_store::cgroup::leaf_policy_for(n, kids_mb);
             format!("{n}={}M/{}M", p.high_mb, p.max_mb)
         })
         .collect();

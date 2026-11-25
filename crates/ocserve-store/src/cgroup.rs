@@ -35,7 +35,7 @@ pub const LEAVES: [&str; 4] = ["plugin", "mcp", "tools", "pty"];
 /// - mcp: live peak 122 MB + margin
 /// - pty: no measured spike, terminal buffers only
 /// - tools: the remainder of the aggregate `kids/` budget, see [`leaf_policy_for`].
-///   A build may use all of it, but cannot take the plugin's share with it.
+///   A build can take most of the budget; at the 640M floor it can crowd the plugin host.
 ///
 /// `high` sits below `max` so the class is throttled (reclaim and slow) before
 /// the kernel kills it.
@@ -79,8 +79,11 @@ pub fn leaf_policy(name: &str) -> LeafPolicy {
 /// Leaf policy for a given aggregate `kids/` budget (MiB).
 ///
 /// Only tools depends on the budget: it takes what the three small classes
-/// leave (`kids_mb - (plugin + mcp + pty) max`), never less than the 640M
-/// default. `high` keeps the same 7/10 ratio the default uses (448 of 640).
+/// leave (`kids_mb - (plugin + mcp + pty) max`), but never less than the 640M
+/// default. That floor applies when `kids_mb` is under 1248M, and then the leaf
+/// maxes sum to more than `kids_mb` (overcommit): a build can take the plugin's
+/// share. The shipped 1024M unit (768M budget) is in that range.
+/// `high` keeps the same 7/10 ratio the default uses (448 of 640).
 pub fn leaf_policy_for(name: &str, kids_mb: u64) -> LeafPolicy {
     if name != "tools" {
         return leaf_policy(name);
@@ -101,12 +104,16 @@ pub fn leaf_policy_for(name: &str, kids_mb: u64) -> LeafPolicy {
 
 /// Aggregate `kids/` memory budget in MiB, and where it came from.
 ///
-/// Derived from the service's own limit so it always fits under it, because the
-/// unit's `memory.max` caps the whole tree including kids:
+/// Derived from the service's own limit, because the unit's `memory.max` caps the
+/// whole tree including kids:
 /// 1. `OCSERVE_KIDS_MEMORY_MAX_MB`, when set to a sane value (explicit wins);
 /// 2. 3/4 of the unit's `memory.max` (`unit_max_mb`), leaving main a quarter;
 /// 3. 1/2 of host memory (`host_mem_mb`), when the unit is uncapped;
 /// 4. 700 MiB, the old fixed default, when nothing can be read.
+///
+/// Rules 2 and 3 are floored at 256 MiB. That floor is above the unit's own cap
+/// only for units under about 340 MiB, which is not a supported configuration;
+/// the kernel's unit cap still binds there.
 pub fn kids_budget_mb(
     env_override: Option<u64>,
     unit_max_mb: Option<u64>,

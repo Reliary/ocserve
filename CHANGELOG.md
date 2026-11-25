@@ -124,6 +124,10 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   700 MiB: unset `OCSERVE_KIDS_MEMORY_MAX_MB` gives 3/4 of the unit's
   `MemoryMax` (1/2 host memory when uncapped), and the tools leaf takes what the
   small classes leave. Raising the unit's `MemoryMax` now raises the budget.
+  On the shipped 1024M unit the kids budget moves from 700M to 768M
+  (`memory.high` 672M). Tools stays at its 448M/640M floor, which overcommits
+  the kids budget; that predates this change (see `leaf_policy_for`). Set
+  `OCSERVE_KIDS_MEMORY_MAX_MB=700` to pin the old budget.
 - A git worktree command that is killed (SIGKILL from the cgroup OOM killer)
   reports the signal and git's stderr. Before, it returned an empty error.
 - A v2 turn now closes the way upstream does, so a loop-guard ask or a dead

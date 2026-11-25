@@ -8,7 +8,12 @@ set -euo pipefail
 CSV="${1:?csv path (scripts/soak.sh output)}"
 [ -s "$CSV" ] || { echo "FAIL: empty/missing csv"; exit 1; }
 
-awk -F, '
+# The kids/ ceiling is derived from the unit's MemoryMax (3/4 of it, see
+# OCSERVE_KIDS_MEMORY_MAX_MB), so it is an input here, not a constant. Default
+# 768 MiB is the shipped 1024M unit. Set SOAK_KIDS_MAX_MB to the soaked unit's
+# kids budget when it differs (e.g. 4608 on a 6 GiB unit).
+KIDS_CAP_MB="${SOAK_KIDS_MAX_MB:-768}"
+awk -F, -v kids_cap_mb="$KIDS_CAP_MB" '
 NR == 1 { next }
 {
   n++
@@ -40,14 +45,15 @@ END {
   dur = last_t - t0
   if (dur < 7200) { print "FAIL: duration " int(dur/60) " min < 2h (gate needs data)"; exit 1 }
   if (bad_health > 0) { print "FAIL: " bad_health " samples whose health probe was not exactly 200 (first at " bad_ts ")"; exit 1 }
-  # Containment ceilings are 1024M parent / 700M kids; a sustained breach means
-  # the classes are not capped as configured. 5% margin for accounting skew.
+  # Containment ceilings are the MemoryMax of the unit (1024M shipped) and the
+  # kids budget (kids_cap_mb); a sustained breach means the classes are not
+  # capped as configured. 5% margin for accounting skew.
   cg_bad = 0; kids_bad = 0
   for (i = 0; i < n; i++) {
     # Empty/blank columns coerce to 0 and are ignored (old runs pre-date the
     # cgroup columns); only a REAL value above the cap is a failure.
     if (cgv[i] > 1073741824 * 1.05) cg_bad++
-    if (kidsv[i] > 734003200 * 1.05) kids_bad++
+    if (kidsv[i] > kids_cap_mb * 1048576 * 1.05) kids_bad++
   }
   if (cg_bad > 0) { print "FAIL: " cg_bad " samples above the parent memory max"; exit 1 }
   if (kids_bad > 0) { print "FAIL: " kids_bad " samples above the kids memory max"; exit 1 }
