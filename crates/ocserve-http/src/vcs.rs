@@ -190,13 +190,26 @@ fn run_git(dir: &str, args: &[&str]) -> Option<(String, i32)> {
 /// only progress lines. This keeps stderr, and names the signal when git was
 /// killed (the kernel OOM killer sends SIGKILL).
 fn run_git_checked(dir: &str, args: &[&str]) -> Result<(), String> {
-    let out = ocserve_store::cgroup::command("git", "tools")
-        .current_dir(dir)
-        .args(args)
-        .output()
+    // Same seam as `run_git`: cgroup containment, GIT_SAFETY (repo config
+    // cannot run hooks/monitors in a client-named directory) and the 30 s
+    // wall-clock cap that keeps a hostile/huge repo from starving the pool.
+    let mut cmd = git_command(dir);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    let verb = match args.first().copied() {
+        Some("worktree") => match args.get(1).copied() {
+            Some(sub) => format!("worktree {sub}"),
+            None => "worktree".to_string(),
+        },
+        Some(v) => v.to_string(),
+        None => "git".to_string(),
+    };
+    let label = format!("git {verb}");
+    let out = ocserve_store::platform::run_with_deadline(cmd, GIT_DEADLINE, &label)
         .map_err(|e| format!("git failed to spawn: {e}"))?;
-    let verb = args.first().copied().unwrap_or("git");
-    git_result(verb, &out.status, &out.stdout, &out.stderr)
+    if !out.status.success() {
+        ocserve_metrics::labeled_counter("ocserve_vcs_git_errors_total", "op=\"worktree\"", 1);
+    }
+    git_result(&verb, &out.status, &out.stdout, &out.stderr)
 }
 
 #[cfg(unix)]
@@ -274,6 +287,101 @@ mod git_result_tests {
         assert!(e.contains("killed by signal 9"), "{e}");
         assert!(e.contains("memory"), "{e}");
         assert!(e.contains("Updating files: 40%"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod worktree_git_safety_tests {
+    use super::*;
+
+    fn sh(cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// `worktree_add` / `worktree_remove` must neutralise repo config that a
+    /// client-named directory controls (`core.hooksPath`, `core.fsmonitor`).
+    /// Positive control per vector: bare git must run the hook, or the
+    /// fixture proves nothing.
+    #[test]
+    fn worktree_calls_carry_git_safety() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        assert!(sh(&dir, &["init", "-q", "."]).status.success());
+        sh(&dir, &["config", "user.email", "t@example.com"]);
+        sh(&dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        sh(&dir, &["add", "a.txt"]);
+        sh(&dir, &["commit", "-q", "-m", "init"]);
+
+        // ---- add: post-checkout via core.hooksPath ----
+        let hooks = dir.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let marker = dir.join("post-checkout");
+        let hook = hooks.join("post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        sh(&dir, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+        let wt_bare = dir.join("wt-bare");
+        let ctl = sh(
+            &dir,
+            &["worktree", "add", "--detach", wt_bare.to_str().unwrap()],
+        );
+        assert!(ctl.status.success(), "{ctl:?}");
+        assert!(
+            marker.exists(),
+            "fixture invalid: bare git did not run post-checkout through hooksPath"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        sh(
+            &dir,
+            &["worktree", "remove", "--force", wt_bare.to_str().unwrap()],
+        );
+
+        let wt = dir.join("wt");
+        let _ = worktree_add(dir.to_str().unwrap(), wt.to_str().unwrap(), None);
+        assert!(
+            !marker.exists(),
+            "post-checkout ran through worktree_add: core.hooksPath was not neutralised"
+        );
+
+        // ---- remove: core.fsmonitor ----
+        let fsm_marker = dir.join("fsm");
+        let fsm = dir.join("fsm.sh");
+        std::fs::write(
+            &fsm,
+            format!("#!/bin/sh\ntouch {}\necho '{{}}'\n", fsm_marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fsm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        sh(&dir, &["config", "core.fsmonitor", fsm.to_str().unwrap()]);
+        // positive control: bare conflict-triggering path? `worktree remove`
+        // itself may not invoke fsmonitor; `status --porcelain` does.
+        sh(&dir, &["status", "--porcelain"]);
+        assert!(
+            fsm_marker.exists(),
+            "fixture invalid: bare git did not run core.fsmonitor"
+        );
+        std::fs::remove_file(&fsm_marker).unwrap();
+        if wt.exists() {
+            let _ = worktree_remove(dir.to_str().unwrap(), wt.to_str().unwrap(), true);
+        }
+        assert!(
+            !fsm_marker.exists(),
+            "core.fsmonitor ran through worktree_remove: GIT_SAFETY missing"
+        );
     }
 }
 

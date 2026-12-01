@@ -1,8 +1,9 @@
 //! L2 per-component cgroup partition (SRE §5 middle-ground stack).
 //!
 //! Goal: children (plugin sidecar, browser host, MCP servers) get a chosen
-//! ceiling (`kids/memory.max`, derived from the unit `MemoryMax`: 3/4 of it,
-//! 768M on the shipped 1024M unit; see `cgroup::kids_budget_mb`) while main's
+//! ceiling (`kids/memory.max`, derived from the unit `MemoryMax`: the unit less
+//! main.low and headroom, 704M on the shipped 1024M unit; see
+//! `cgroup::kids_budget_mb`) while main's
 //! headroom under the unit `MemoryMax` becomes a *guarantee* instead of an
 //! `oom_score_adj` lottery.
 //!
@@ -370,7 +371,7 @@ pub fn setup_in(root: &Path, disabled: bool) -> Partition {
     for (path, value) in [
         (
             root.join("main/memory.low"),
-            (256u64 * 1024 * 1024).to_string(),
+            (ocserve_store::cgroup::MAIN_LOW_MB * 1024 * 1024).to_string(),
         ),
         (root.join("main/memory.high"), "max".to_string()),
         (
@@ -489,8 +490,9 @@ fn log_budget(root: &Path, kids: &Path, kids_mb: u64) {
         Some(p) => {
             // UNRECLAIMABLE comparison: kids.max + main.low are anon+slab
             // commitments; page cache is charged to the parent but reclaimed
-            // first. 64 MB is the working reserve for slab and page tables.
-            const HEADROOM_MB: u64 = 64;
+            // first. HEADROOM_MB is the working reserve for slab and page tables,
+            // the same one kids_budget_mb leaves under the unit cap.
+            const HEADROOM_MB: u64 = ocserve_store::cgroup::HEADROOM_MB;
             let committed = kids_mb + main_low;
             if committed + HEADROOM_MB > p {
                 tracing::warn!(
@@ -566,7 +568,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("cgroup.subtree_control"), "").unwrap();
         if memory {
-            // The service's own cap: a 6 GiB unit gives kids 3/4 = 4608 MiB.
+            // The service's own cap: a 6 GiB unit gives kids 6144 - 256 - 64 = 5824 MiB.
             std::fs::write(root.join("memory.max"), (6144u64 * 1024 * 1024).to_string()).unwrap();
         }
         root
@@ -608,7 +610,7 @@ mod tests {
             );
             // Per-class caps are the containment primitive: without them every
             // leaf inherits `max` and a build starves the plugin host.
-            let policy = ocserve_store::cgroup::leaf_policy_for(name, 4608);
+            let policy = ocserve_store::cgroup::leaf_policy_for(name, 5824);
             assert_eq!(
                 std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
                 (policy.max_mb * 1024 * 1024).to_string(),
@@ -651,8 +653,8 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(root.join("kids/memory.high")).unwrap(),
-            (4032u64 * 1024 * 1024).to_string(),
-            "kids must throttle (7/8 of the 4608 MiB budget) before the hard cap"
+            (5096u64 * 1024 * 1024).to_string(),
+            "kids must throttle (7/8 of the 5824 MiB budget) before the hard cap"
         );
         // Aggregate must NOT carry oom.group: kids/ is a set of independent
         // services, so a build spiking must not take the browser host with it.
@@ -675,8 +677,8 @@ mod tests {
         assert_eq!(p, Partition::Ok);
         assert_eq!(
             std::fs::read_to_string(root.join("kids/memory.max")).unwrap(),
-            (4608u64 * 1024 * 1024).to_string(),
-            "kids ceiling is 3/4 of the unit's 6 GiB memory.max, in bytes (kernel takes plain bytes)"
+            (5824u64 * 1024 * 1024).to_string(),
+            "kids ceiling is the unit's 6 GiB memory.max less main.low and headroom, in bytes (kernel takes plain bytes)"
         );
         let sc = std::fs::read_to_string(root.join("cgroup.subtree_control")).unwrap();
         assert!(

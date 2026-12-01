@@ -82,7 +82,7 @@ pub fn leaf_policy(name: &str) -> LeafPolicy {
 /// leave (`kids_mb - (plugin + mcp + pty) max`), but never less than the 640M
 /// default. That floor applies when `kids_mb` is under 1248M, and then the leaf
 /// maxes sum to more than `kids_mb` (overcommit): a build can take the plugin's
-/// share. The shipped 1024M unit (768M budget) is in that range.
+/// share. The shipped 1024M unit (704M budget) is in that range.
 /// `high` keeps the same 7/10 ratio the default uses (448 of 640).
 pub fn leaf_policy_for(name: &str, kids_mb: u64) -> LeafPolicy {
     if name != "tools" {
@@ -102,18 +102,28 @@ pub fn leaf_policy_for(name: &str, kids_mb: u64) -> LeafPolicy {
     }
 }
 
+/// main's `memory.low` in MiB: reclaim protection for the server, written by the
+/// partition setup. The kids budget leaves it room under the unit cap.
+pub const MAIN_LOW_MB: u64 = 256;
+
+/// Working reserve for anon+slab under the unit cap, in MiB. The kids budget is
+/// sized so that `kids.max + main.low + HEADROOM_MB` fits the unit's `memory.max`.
+pub const HEADROOM_MB: u64 = 64;
+
 /// Aggregate `kids/` memory budget in MiB, and where it came from.
 ///
 /// Derived from the service's own limit, because the unit's `memory.max` caps the
 /// whole tree including kids:
 /// 1. `OCSERVE_KIDS_MEMORY_MAX_MB`, when set to a sane value (explicit wins);
-/// 2. 3/4 of the unit's `memory.max` (`unit_max_mb`), leaving main a quarter;
+/// 2. the unit's `memory.max` (`unit_max_mb`) less [`MAIN_LOW_MB`] and
+///    [`HEADROOM_MB`], so `kids.max + main.low + headroom` equals the unit cap
+///    (704M on the shipped 1024M unit, 5824M on a 6 GiB unit);
 /// 3. 1/2 of host memory (`host_mem_mb`), when the unit is uncapped;
 /// 4. 700 MiB, the old fixed default, when nothing can be read.
 ///
-/// Rules 2 and 3 are floored at 256 MiB. That floor is above the unit's own cap
-/// only for units under about 340 MiB, which is not a supported configuration;
-/// the kernel's unit cap still binds there.
+/// Rules 2 and 3 are floored at 256 MiB. Rule 2 reaches the floor only for units
+/// under 576 MiB; there the boot log's budget warning fires and the kernel's unit
+/// cap still binds.
 pub fn kids_budget_mb(
     env_override: Option<u64>,
     unit_max_mb: Option<u64>,
@@ -123,7 +133,8 @@ pub fn kids_budget_mb(
         return (v, "env");
     }
     if let Some(u) = unit_max_mb {
-        return ((u * 3 / 4).max(256), "unit-memory-max");
+        let kids = u.saturating_sub(MAIN_LOW_MB + HEADROOM_MB).max(256);
+        return (kids, "unit-memory-max");
     }
     if let Some(h) = host_mem_mb {
         return ((h / 2).max(256), "host-memory");
@@ -147,16 +158,34 @@ mod budget_tests {
     fn out_of_range_env_is_ignored() {
         assert_eq!(
             kids_budget_mb(Some(5), Some(6144), None),
-            (4608, "unit-memory-max")
+            (5824, "unit-memory-max")
         );
     }
 
     #[test]
-    fn three_quarters_of_the_unit_cap() {
-        // ideapad5 unit MemoryMax 6 GiB -> 4.5 GiB for kids, 1.5 GiB left for main.
+    fn unit_less_main_low_and_headroom() {
+        // ideapad5 unit MemoryMax 6 GiB: 6144 - 256 (main.low) - 64 (headroom).
         assert_eq!(
             kids_budget_mb(None, Some(6144), Some(12000)),
-            (4608, "unit-memory-max")
+            (5824, "unit-memory-max")
+        );
+    }
+
+    #[test]
+    fn shipped_unit_leaves_headroom_under_the_cap() {
+        // 1024M unit: kids 704 + main.low 256 + headroom 64 = 1024 exactly, so the
+        // boot-log "memory budget tight" warning does not fire by default.
+        let (kids, source) = kids_budget_mb(None, Some(1024), None);
+        assert_eq!((kids, source), (704, "unit-memory-max"));
+        assert_eq!(kids + MAIN_LOW_MB + HEADROOM_MB, 1024);
+    }
+
+    #[test]
+    fn tiny_unit_hits_the_floor() {
+        // Below 576M the rule gives less than the 256M floor, so the floor applies.
+        assert_eq!(
+            kids_budget_mb(None, Some(512), None),
+            (256, "unit-memory-max")
         );
     }
 

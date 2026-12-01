@@ -145,11 +145,12 @@ fi
 # Before 2026-10-23 every leaf inherited `memory.max=max`, so one build could
 # consume the whole kids pot and starve the plugin host; `cpu` was not even
 # enabled, so a build competed with the API on equal terms.
-# Kids budget is 3/4 of the unit's MemoryMax (1024M here -> 768M), and
-# memory.high is 7/8 of that (672M). See cgroup::kids_budget_mb.
-[ "$(cat "$ROOT/kids/memory.high" 2>/dev/null)" = "704643072" ] \
-  && ok "kids/ throttles at 672M before its 768M cap" \
-  || bad "kids/ memory.high != 672M (got $(cat "$ROOT/kids/memory.high" 2>/dev/null))"
+# Kids budget is the unit's MemoryMax less main.low (256M) and 64M headroom
+# (1024M here -> 704M), and memory.high is 7/8 of that (616M). See
+# cgroup::kids_budget_mb.
+[ "$(cat "$ROOT/kids/memory.high" 2>/dev/null)" = "645922816" ] \
+  && ok "kids/ throttles at 616M before its 704M cap" \
+  || bad "kids/ memory.high != 616M (got $(cat "$ROOT/kids/memory.high" 2>/dev/null))"
 [ "$(cat "$ROOT/main/memory.max" 2>/dev/null)" = "805306368" ] \
   && ok "main has its own 768M backstop" \
   || bad "main memory.max != 768M (got $(cat "$ROOT/main/memory.max" 2>/dev/null))"

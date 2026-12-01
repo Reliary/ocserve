@@ -8,11 +8,11 @@ set -euo pipefail
 CSV="${1:?csv path (scripts/soak.sh output)}"
 [ -s "$CSV" ] || { echo "FAIL: empty/missing csv"; exit 1; }
 
-# The kids/ ceiling is derived from the unit's MemoryMax (3/4 of it, see
-# OCSERVE_KIDS_MEMORY_MAX_MB), so it is an input here, not a constant. Default
-# 768 MiB is the shipped 1024M unit. Set SOAK_KIDS_MAX_MB to the soaked unit's
-# kids budget when it differs (e.g. 4608 on a 6 GiB unit).
-KIDS_CAP_MB="${SOAK_KIDS_MAX_MB:-768}"
+# The kids/ ceiling is derived from the unit's MemoryMax (the unit less main.low
+# and headroom, see kids_budget_mb), so it is an input here, not a constant.
+# Default 704 MiB is the shipped 1024M unit. Set SOAK_KIDS_MAX_MB to the soaked
+# unit's kids budget when it differs (e.g. 5824 on a 6 GiB unit).
+KIDS_CAP_MB="${SOAK_KIDS_MAX_MB:-704}"
 awk -F, -v kids_cap_mb="$KIDS_CAP_MB" '
 NR == 1 { next }
 {

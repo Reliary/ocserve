@@ -44,7 +44,7 @@ job (see `SRE.md §5.5`).
 | Node | memory.low | memory.high | memory.max | cpu.weight |
 |---|---|---|---|---|
 | `main` (server) | 256M | `max` (disabled) | 768M | 500 |
-| `kids/` aggregate | - | 640M | 700M | 100 |
+| `kids/` aggregate | - | 616M | 704M | 100 |
 | `kids/plugin` | - | 288M | 320M | 100 |
 | `kids/mcp` | - | 160M | 192M | 100 |
 | `kids/tools` | - | 448M | 640M | 50 |

@@ -369,7 +369,7 @@ pub const CONTRACT: &[Var] = &[
         "OCSERVE_KIDS_MEMORY_MAX_MB",
         "derived",
         "32-1048576",
-        "Aggregate memory cap for the kids/ cgroup. Unset: 3/4 of the service's own `MemoryMax` (or 1/2 host memory when uncapped). Tools takes the remainder.",
+        "Aggregate memory cap for the kids/ cgroup. Unset: the service's own `MemoryMax` less main's 256M `memory.low` and a 64M headroom (704M on the shipped 1024M unit), or 1/2 host memory when uncapped. Tools takes the remainder.",
     ),
     op(
         "Cgroups and lifecycle",
