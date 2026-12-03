@@ -192,6 +192,10 @@ pub struct PromptRequest {
     pub system: Option<String>,
     pub variant: Option<String>,
     pub parts: Vec<Value>,
+    /// v2-only `PromptInput.metadata`; not part of the v1 wire (see
+    /// `WIRE_KEYS`/`decode`), carried to the stored user message by v2
+    /// admission. Defaults to `None` for every v1 constructor.
+    pub metadata: Option<Value>,
 }
 
 impl PromptRequest {

@@ -459,6 +459,34 @@ pub fn compact_splice(
     out: &mut Vec<u8>,
     scratch: &mut SpliceScratch,
 ) -> bool {
+    compact_splice_impl(src, id, session_id, message, out, scratch, false)
+}
+
+/// [`compact_splice`] for the v1 message walk: a top-level `metadata` member
+/// is dropped before serialization. v2 stores `PromptInput.metadata` on the
+/// user message info (Paseo needs it); the frozen v1 `UserMessage` has no such
+/// field, so the v1 list must not serve it. Parts keep their own metadata —
+/// call this only for message info.
+pub fn compact_splice_v1_message(
+    src: &str,
+    id: &str,
+    session_id: &str,
+    message: Option<&str>,
+    out: &mut Vec<u8>,
+    scratch: &mut SpliceScratch,
+) -> bool {
+    compact_splice_impl(src, id, session_id, message, out, scratch, true)
+}
+
+fn compact_splice_impl(
+    src: &str,
+    id: &str,
+    session_id: &str,
+    message: Option<&str>,
+    out: &mut Vec<u8>,
+    scratch: &mut SpliceScratch,
+    drop_metadata: bool,
+) -> bool {
     let b = src.as_bytes();
     let mut i = 0usize;
     while i < b.len() && is_json_ws(b[i]) {
@@ -584,6 +612,18 @@ pub fn compact_splice(
         if key_ref.is_some_and(|k| k.starts_with("$serde_json::private")) {
             ok = false;
             break;
+        }
+        // v1 message info must not expose the v2-only metadata member. Skip
+        // key and value entirely (no comma, `first` untouched).
+        if drop_metadata && key_ref == Some("metadata") {
+            i = match skip_value(b, i) {
+                Some(next) => next,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            continue;
         }
         let key: Option<Col> = key_ref.and_then(Col::of);
 
