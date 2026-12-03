@@ -1546,6 +1546,139 @@ async fn v2_drain_runs_turn_and_releases_claim() {
     // CONTROL: drain that skips claim release → held stays true, red.
 }
 
+/// v2 `PromptInput.metadata` (Paseo's `paseoClientMessageId`) must persist on
+/// the user message, reach both the v2 REST projection and the live
+/// `message.updated` frame, and stay off the v1 wire/event log.
+#[tokio::test]
+async fn v2_prompt_metadata_round_trips_and_v1_stays_clean() {
+    let addr = spawn_stub_provider();
+    let st = setup_with_v2(addr, true);
+    let app = ocserve_http::router(st.clone());
+    let mut rx = st.bus.subscribe();
+    let metadata = json!({"paseoClientMessageId": "test-abc-123"});
+
+    let (status, admitted) = post_prompt(
+        &app,
+        json!({"text": "metadata roundtrip", "metadata": metadata}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(admitted["data"]["payload"]["metadata"], metadata);
+    wait_drain(&st).await;
+
+    // Stored user message carries it.
+    let conn = ocserve_store::pragma::open_reader(&st.db).unwrap();
+    let info_txt: String = conn
+        .query_row(
+            "SELECT info FROM msg WHERE session_id='ses_v2a' AND role='user' ORDER BY seq LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored: Value = serde_json::from_str(&info_txt).unwrap();
+    assert_eq!(stored["metadata"], metadata, "stored user info: {stored}");
+
+    // Durable event log keeps the frozen v1 UserMessage (no metadata key).
+    let payloads: Vec<String> = conn
+        .prepare(
+            "SELECT payload FROM event WHERE session_id='ses_v2a' \
+             AND type LIKE 'message.updated%' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    let user_event = payloads
+        .iter()
+        .map(|p| serde_json::from_str::<Value>(p).unwrap())
+        .find(|p| p["info"]["role"] == "user")
+        .expect("user message.updated event");
+    assert!(
+        user_event["info"].get("metadata").is_none(),
+        "v2 metadata must not enter the v1 event log: {user_event}"
+    );
+
+    // v2 projection carries it.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/session/ses_v2a/message?order=asc&limit=200")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let user = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["type"] == "user")
+        .expect("v2 user projection");
+    assert_eq!(user["metadata"], metadata, "v2 projection: {user}");
+
+    // v1 REST keeps its frozen UserMessage shape.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/session/ses_v2a/message")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let v1: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let v1_user = v1
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["info"]["role"] == "user")
+        .expect("v1 user message");
+    assert!(
+        v1_user["info"].get("metadata").is_none(),
+        "v1 wire must not gain metadata: {v1_user}"
+    );
+
+    // Live plain frame carries it (the /api/event encoder moves it to the
+    // top-level v2 `metadata` + data.info; unit-tested in lib.rs). The v1
+    // sync twin must stay clean.
+    let mut live_user = None;
+    let mut sync_user = None;
+    while let Ok(frame) = rx.try_recv() {
+        let v: Value = serde_json::from_str(&frame).unwrap();
+        let payload = &v["payload"];
+        if payload["type"] == "message.updated" && payload["properties"]["info"]["role"] == "user" {
+            live_user = Some(payload.clone());
+        }
+        if payload["type"] == "sync"
+            && payload["syncEvent"]["type"] == "message.updated.1"
+            && payload["syncEvent"]["data"]["info"]["role"] == "user"
+        {
+            sync_user = Some(payload.clone());
+        }
+    }
+    let live_user = live_user.expect("live user message.updated frame");
+    assert_eq!(live_user["metadata"], metadata);
+    let sync_user = sync_user.expect("user message.updated sync twin");
+    assert!(
+        sync_user["syncEvent"]["data"]["info"]
+            .get("metadata")
+            .is_none(),
+        "v1 sync twin must not carry v2 metadata: {sync_user}"
+    );
+    // CONTROL: drop the metadata argument to run_v2_prompt_turn → the stored,
+    // projection and live assertions are red; persist it in the event info →
+    // the v1 event-log/v1 REST assertions are red.
+}
+
 #[tokio::test]
 async fn v2_drain_reports_provider_failure_as_terminal_failure() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -4906,6 +4906,9 @@ async fn run_v2_prompt_turn(
     let req = ocserve_core::wire::PromptRequest {
         message_id: Some(item_id.to_string()),
         parts: v2_payload_parts(payload),
+        // v2 PromptInput.metadata (Paseo's `paseoClientMessageId`). The inbox
+        // row is the durable carrier between admission and this turn.
+        metadata: payload.get("metadata").cloned().filter(|v| !v.is_null()),
         ..Default::default()
     };
     run_v2_delivered_turn(

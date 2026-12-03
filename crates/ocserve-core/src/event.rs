@@ -321,6 +321,41 @@ pub fn frame(directory: &str, event_type: &str, properties: Value) -> Value {
     })
 }
 
+/// Encode a durable domain event frame: the v1 `{directory,project,payload}`
+/// envelope plus the v2 durability coordinates inside `payload` (the `/event`
+/// and `/global/event` encoders strip them; `/api/event` moves them to the
+/// top-level v2 `durable` field).
+///
+/// Upstream's v2 live events carry `{durable:{aggregateID,seq,version}}`; the
+/// durable log carries the same envelope. Our v1 plain frame had no seq (it
+/// lived only in the sync twin, which `/api/event` drops), so a v2 client that
+/// reads `event.durable.seq` (Paseo does for `session.execution.*`) crashed on
+/// the live frame. Emitting the coordinates on the plain frame keeps ONE live
+/// v2 event per durable event (no duplicate plain + sync frames) and makes the
+/// live id/seq equal to the log row.
+pub fn durable_frame(
+    directory: &str,
+    event_type: &str,
+    properties: Value,
+    seq: i64,
+    session_id: &str,
+) -> Value {
+    json!({
+        "directory": directory,
+        "project": "global",
+        "payload": {
+            "id": format!("evt_{seq}"),
+            "type": event_type,
+            "properties": normalize_props(event_type, properties),
+            "durable": {
+                "aggregateID": session_id,
+                "seq": seq,
+                "version": 1
+            }
+        }
+    })
+}
+
 /// Normalize event `properties` to satisfy the frozen contract's required
 /// fields for the event type — a single choke point so no emitter can ship a
 /// spec-violating payload (the 2026-10-09 TUI crash class: `part.updated`

@@ -1726,10 +1726,17 @@ pub fn project_page_v2(
                         agents.push(v);
                     }
                 }
-                out.push(json!({
+                let mut msg = json!({
                     "id": mid, "time": time, "type": "user",
                     "text": text, "files": files, "agents": agents,
-                }));
+                });
+                // v2 PromptInput.metadata (optional `Session.Message.User`
+                // field; Paseo matches its submitted row by
+                // `metadata.paseoClientMessageId`).
+                if let Some(metadata) = info.get("metadata").filter(|v| !v.is_null()) {
+                    msg["metadata"] = metadata.clone();
+                }
+                out.push(msg);
             }
             "assistant" => {
                 out.push(json!({
@@ -1967,7 +1974,7 @@ pub fn for_each_message_json(
             let mut chunk = String::with_capacity(info_txt.len() + 8192);
             chunk.push_str("{\"info\":");
             ser.clear();
-            let spliced_info = crate::splice::compact_splice(
+            let spliced_info = crate::splice::compact_splice_v1_message(
                 info_txt,
                 mid,
                 session_id,
@@ -1982,7 +1989,11 @@ pub fn for_each_message_json(
                 // DOM fallback — unreachable on real data, proven by the
                 // corpus differential, and never silent
                 let info: serde_json::Value = serde_json::from_str(info_txt)?;
-                let info = merge_columns(info, mid, session_id, None);
+                let mut info = merge_columns(info, mid, session_id, None);
+                // v2-only user-message metadata must not leak on the v1 wire.
+                if let serde_json::Value::Object(m) = &mut info {
+                    m.remove("metadata");
+                }
                 ser.clear();
                 serde_json::to_writer(&mut ser, &info)?;
                 chunk.push_str(std::str::from_utf8(&ser)?);
@@ -2704,6 +2715,23 @@ pub fn emit_event(
     event_type: &str,
     payload: &serde_json::Value,
 ) -> anyhow::Result<(i64, String)> {
+    let seq = append_versioned(writer, session_id, event_type, payload)?;
+    Ok((seq, format!("evt_{seq}")))
+}
+
+/// Versioned append returning the allocated seq (hot prompt path — V2-PLAN.md
+/// P2/C4). `RETURNING seq` allocates inside the same INSERT, so this is not
+/// the separate `SELECT MAX(seq)` read that C4 removed.
+///
+/// The seq is needed on the live frame too: v2 durable events carry
+/// `{aggregateID,seq,version}` and must agree with the log row. Returning it
+/// here keeps the live id (`evt_{seq}`) and envelope identical to storage.
+pub fn append_versioned(
+    writer: &Writer,
+    session_id: Option<&str>,
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> anyhow::Result<i64> {
     let versioned = versioned_event_type(event_type);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2721,9 +2749,9 @@ pub fn emit_event(
     // `onConflictDoUpdate`), so the read-back was a mechanism divergence, not
     // a shared quirk.
     //
-    // The durable seq feeds the v1 sync-twin `seq` and the inbox
-    // `enqueued_seq` (ordered by `inbox_list`). The v2 log watermark uses the
-    // table's AUTOINCREMENT rowid and was never affected.
+    // The durable seq feeds the v1 sync-twin `seq`, the live v2 `durable`
+    // envelope, and the inbox `enqueued_seq` (ordered by `inbox_list`). The
+    // v2 log watermark uses the same AUTOINCREMENT seq.
     let ack = writer.write_capture(vec![WriteOp::SqlReturning {
         sql: "INSERT INTO event (session_id, project_id, type, payload, time_created) \
               VALUES (?1, 'global', ?2, ?3, ?4) RETURNING seq"
@@ -2743,25 +2771,7 @@ pub fn emit_event(
         .ok_or_else(|| anyhow::anyhow!("event insert returned no seq"))?;
     // Retention stays on the same throttled tick as before.
     crate::maybe_prune_events(writer, now)?;
-    Ok((seq, format!("evt_{seq}")))
-}
-
-/// Versioned append WITHOUT the seq read-back (hot prompt path — V2-PLAN.md
-/// P2/C4: the per-emission MAX query showed up as pure overhead once the
-/// prompt-local counter proved authoritative for sync twins; admission paths
-/// that need the durable seq keep using `emit_event`).
-pub fn append_versioned(
-    writer: &Writer,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &serde_json::Value,
-) -> anyhow::Result<()> {
-    append_event(
-        writer,
-        session_id,
-        &versioned_event_type(event_type),
-        payload,
-    )
+    Ok(seq)
 }
 
 /// Suffix the durable version onto an event type (`type` → `type@v1`).
