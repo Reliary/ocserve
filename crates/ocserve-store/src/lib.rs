@@ -1733,7 +1733,7 @@ pub fn project_page_v2(
                 // v2 PromptInput.metadata (optional `Session.Message.User`
                 // field; Paseo matches its submitted row by
                 // `metadata.paseoClientMessageId`).
-                if let Some(metadata) = info.get("metadata").filter(|v| !v.is_null()) {
+                if let Some(metadata) = info.get("metadata").filter(|v| v.is_object()) {
                     msg["metadata"] = metadata.clone();
                 }
                 out.push(msg);
@@ -2702,13 +2702,13 @@ pub const EVENT_MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Upstream v2 versions durable event types (`type@vN`) and addresses events
 /// by stable `evt_` ids with a per-aggregate `{aggregateID, seq, version}`
 /// envelope. Our `event` table carries the unversioned v1 type and an
-/// AUTOINCREMENT seq, and the two emitters (`prompt.rs emit_durable`,
-/// `lib.rs emit_durable_http`) each mint ids differently. This function is the
-/// SINGLE choke through which every durable emission flows (rule: no direct
-/// `append_event` calls from server paths — the guard enforces it):
-/// it stamps the versioned type, mints the stable id from the allocated seq,
-/// appends the row, and returns `(seq, id)` so the live frames and the stored
-/// row agree byte-for-byte. One write, two grammars (D5).
+/// AUTOINCREMENT seq. Both emitters (`prompt.rs emit_durable`,
+/// `lib.rs emit_durable_http`) route through `append_versioned`, the single
+/// storage choke (rule: no direct `append_event` calls from server paths — the
+/// guard enforces it), so the versioned type and seq are stamped once.
+/// `emit_event` is the `(seq, id)` convenience for handlers; the prompt path
+/// uses the seq directly. The id and envelope therefore agree with the stored
+/// row byte-for-byte. One write, two grammars (D5).
 pub fn emit_event(
     writer: &Writer,
     session_id: Option<&str>,

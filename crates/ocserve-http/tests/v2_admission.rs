@@ -192,6 +192,56 @@ async fn wait_drain(st: &Arc<AppState>) {
     panic!("v2 drain did not complete");
 }
 
+/// Read `/api/event` until `stop` sees the frames it needs. `ready` fires
+/// after the SSE response exists, i.e. after the bus subscription is taken.
+async fn collect_api_event_until(
+    app: axum::Router,
+    ready: tokio::sync::oneshot::Sender<()>,
+    mut stop: impl FnMut(&[Value]) -> bool,
+) -> Vec<Value> {
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/event")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = ready.send(());
+    let mut body = resp.into_body();
+    let mut buf = String::new();
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if stop(&out) {
+            return out;
+        }
+        let frame = tokio::time::timeout_at(deadline, body.frame())
+            .await
+            .expect("event frame within bound")
+            .expect("stream open")
+            .expect("frame decodes");
+        if let Ok(data) = frame.into_data() {
+            buf.push_str(&String::from_utf8_lossy(&data));
+        }
+        while let Some(idx) = buf.find("\n\n") {
+            let block = buf[..idx].to_string();
+            buf.drain(..idx + 2);
+            for line in block.lines() {
+                let Some(raw) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+}
+
 /// The flag MUST NOT gate an operation that exists in the frozen v1 contract.
 /// `POST /api/session/{id}/prompt` is in 1.18.31, so with the flag off it is
 /// served by its handler — here it answers the legitimate unknown-session
@@ -1577,6 +1627,7 @@ async fn v2_prompt_metadata_round_trips_and_v1_stays_clean() {
         .unwrap();
     let stored: Value = serde_json::from_str(&info_txt).unwrap();
     assert_eq!(stored["metadata"], metadata, "stored user info: {stored}");
+    let user_id = stored["id"].as_str().unwrap().to_string();
 
     // Durable event log keeps the frozen v1 UserMessage (no metadata key).
     let payloads: Vec<String> = conn
@@ -1598,6 +1649,7 @@ async fn v2_prompt_metadata_round_trips_and_v1_stays_clean() {
         user_event["info"].get("metadata").is_none(),
         "v2 metadata must not enter the v1 event log: {user_event}"
     );
+    drop(conn);
 
     // v2 projection carries it.
     let resp = app
@@ -1647,6 +1699,41 @@ async fn v2_prompt_metadata_round_trips_and_v1_stays_clean() {
         "v1 wire must not gain metadata: {v1_user}"
     );
 
+    // Single-message routes apply the same split.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/session/ses_v2a/message/{user_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v2_one: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v2_one["data"]["metadata"], metadata, "v2 single: {v2_one}");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/session/ses_v2a/message/{user_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v1_one: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        v1_one["info"].get("metadata").is_none(),
+        "v1 single must not gain metadata: {v1_one}"
+    );
+
     // Live plain frame carries it (the /api/event encoder moves it to the
     // top-level v2 `metadata` + data.info; unit-tested in lib.rs). The v1
     // sync twin must stay clean.
@@ -1677,6 +1764,77 @@ async fn v2_prompt_metadata_round_trips_and_v1_stays_clean() {
     // CONTROL: drop the metadata argument to run_v2_prompt_turn → the stored,
     // projection and live assertions are red; persist it in the event info →
     // the v1 event-log/v1 REST assertions are red.
+}
+
+/// The reported Paseo failure was a LIVE `/api/event` consumer, so assert the
+/// actual SSE frames (not just the encoder/bus): execution events carry the
+/// log's durable envelope, and the user `message.updated` carries metadata.
+#[tokio::test]
+async fn v2_api_event_live_frames_carry_durable_and_metadata() {
+    let addr = spawn_stub_provider();
+    let st = setup_with_v2(addr, true);
+    let app = ocserve_http::router(st.clone());
+    let metadata = json!({"paseoClientMessageId": "sse-abc-123"});
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let reader_app = app.clone();
+    let reader = tokio::spawn(async move {
+        collect_api_event_until(reader_app, ready_tx, |frames| {
+            frames
+                .iter()
+                .any(|f| f["type"] == "session.execution.started")
+                && frames
+                    .iter()
+                    .any(|f| f["type"] == "message.updated" && f["data"]["info"]["role"] == "user")
+        })
+        .await
+    });
+    ready_rx.await.expect("SSE subscription ready");
+
+    let (status, _) =
+        post_prompt(&app, json!({"text": "sse metadata", "metadata": metadata})).await;
+    assert_eq!(status, StatusCode::OK);
+    wait_drain(&st).await;
+
+    let frames = tokio::time::timeout(std::time::Duration::from_secs(10), reader)
+        .await
+        .expect("SSE reader bounded")
+        .expect("SSE reader joined");
+    let started = frames
+        .iter()
+        .find(|f| f["type"] == "session.execution.started")
+        .expect("live execution.started");
+    let conn = ocserve_store::pragma::open_reader(&st.db).unwrap();
+    let (seq, stored_type): (i64, String) = conn
+        .query_row(
+            "SELECT seq, type FROM event WHERE session_id='ses_v2a' \
+             AND type LIKE 'session.execution.started%' ORDER BY seq LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(started["id"], format!("evt_{seq}"));
+    assert_eq!(
+        started["type"],
+        ocserve_store::unversioned_event_type(&stored_type)
+    );
+    assert_eq!(
+        started["durable"],
+        json!({"aggregateID": "ses_v2a", "seq": seq, "version": 1})
+    );
+
+    let user = frames
+        .iter()
+        .find(|f| f["type"] == "message.updated" && f["data"]["info"]["role"] == "user")
+        .expect("live user message.updated");
+    assert_eq!(user["metadata"], metadata);
+    assert_eq!(user["data"]["info"]["metadata"], metadata);
+    assert!(
+        user["durable"]["seq"].as_i64().is_some(),
+        "durable session event must carry its seq: {user}"
+    );
+    // CONTROL: drop payload.durable in durable_frame → execution assertion is
+    // red; drop the live metadata extraction → message assertion is red.
 }
 
 #[tokio::test]
