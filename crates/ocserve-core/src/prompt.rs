@@ -6,7 +6,7 @@
 //! user message (fixture fact). Durable events carry sync twins (per-session
 //! seq, seeded once).
 
-use crate::event::{EventBus, frame, sync_frame};
+use crate::event::{EventBus, durable_frame, frame, sync_frame};
 use crate::ids::{msg_id, prt_id};
 use crate::permission::PermissionGate;
 use anyhow::{Context, Result};
@@ -335,12 +335,14 @@ pub(crate) fn message_tokens(u: &Usage) -> Value {
 }
 
 /// Emit a durable event: persist to ring, publish plain frame + sync twin.
-/// `seq` is a session-local counter seeded once (avoids re-opening readers).
+/// `seq` is advanced from the allocated durable seq for callers that still
+/// thread the counter; the stored seq (not a local guess) is authoritative.
 ///
-/// V2-PLAN.md P2: this is the single emission choke alongside
-/// `emit_durable_http` — both flow through `ocserve_store::emit_event`, which
-/// stamps the versioned durable type (`type@v1`) and mints the stable id from
-/// the allocated seq. One write, two grammars (D5).
+/// V2-PLAN.md P2: this is one of the two emission chokes (alongside
+/// `emit_durable_http`). Both go through `ocserve_store::append_versioned`,
+/// which stamps the versioned durable type (`type@v1`) and returns the
+/// allocated seq, so the live id/envelope and the stored row agree. One write,
+/// two grammars (D5).
 pub(crate) fn emit_durable(
     ctx: &PromptContext,
     writer: &ocserve_store::Writer,
@@ -349,30 +351,48 @@ pub(crate) fn emit_durable(
     properties: Value,
     seq: &mut i64,
 ) -> Result<()> {
+    emit_durable_with_metadata(ctx, writer, session_id, event_type, properties, None, seq)
+}
+
+/// Durable emission with an optional v2-only live payload field.
+///
+/// `live_metadata` is attached to the published plain frame (never persisted,
+/// never on the v1 sync twin), so a v2 `message.updated` can carry the prompt
+/// metadata without putting a v2-only key into the v1 event log or its schema.
+fn emit_durable_with_metadata(
+    ctx: &PromptContext,
+    writer: &ocserve_store::Writer,
+    session_id: &str,
+    event_type: &str,
+    properties: Value,
+    live_metadata: Option<Value>,
+    seq: &mut i64,
+) -> Result<()> {
     // normalize ONCE so the persisted payload and every published frame agree
     // (the event-log validator reads the persisted copy).
     let properties = crate::event::normalize_props(event_type, properties);
-    // Hot path: versioned append WITHOUT the seq read-back (the MAX query
-    // per emission is pure overhead here — the prompt-local counter is
-    // authoritative for sync twins; see NOTE above).
-    ocserve_store::append_versioned(writer, Some(session_id), event_type, &properties)?;
+    // `RETURNING seq` allocates inside the same INSERT (no separate MAX
+    // query). The durable seq is used for BOTH the sync twin and the v2 live
+    // envelope, so the live id/seq cannot drift from the log row.
+    let this_seq =
+        ocserve_store::append_versioned(writer, Some(session_id), event_type, &properties)?;
+    *seq = this_seq + 1;
     ocserve_metrics::labeled_counter(
         "ocserve_events_emitted_total",
         &format!("type=\"{event_type}\""),
         1,
     );
-    let this_seq = *seq;
-    *seq += 1;
-    // NOTE: no assert linking the stored seq to this_seq. The prompt-local
-    // counter is seeded once at turn start (preflight) while the stored seq
-    // is the live per-session MAX — they diverge whenever the writer queue
-    // hasn't flushed seed rows yet or another writer interleaves (proven by
-    // the autonomy title test: stored 9 vs local 1 on a first-turn emit).
-    // The sync twin keeps the local counter (wire-identical to pre-choke);
-    // the durable seq is authoritative for inbox ordering. Conflating them
-    // would be the bug, not the fix.
-    ctx.bus
-        .publish(frame(&ctx.directory, event_type, properties.clone()));
+    let mut live = durable_frame(
+        &ctx.directory,
+        event_type,
+        properties.clone(),
+        this_seq,
+        session_id,
+    );
+    if let Some(metadata) = live_metadata {
+        live["payload"]["metadata"] = metadata;
+    }
+    ctx.bus.publish(live);
     ctx.bus.publish(sync_frame(
         &ctx.directory,
         event_type,
@@ -2192,6 +2212,13 @@ pub async fn run_prompt_with(
     if let Some(f) = &req.format {
         user_info["format"] = f.clone();
     }
+    // v2 `Session.Message.User.metadata` (PromptInput.metadata; Paseo sends
+    // `{paseoClientMessageId}` and matches its own submitted row through it).
+    // v1 PromptInput has no metadata key and keeps the frozen UserMessage
+    // shape: the v1 readers strip this key (see store's v1 message walk).
+    if let Some(metadata) = req.metadata.as_ref().filter(|v| !v.is_null()) {
+        user_info["metadata"] = metadata.clone();
+    }
     // v1 parity: chat.message (prompt.ts:1000) fires BEFORE persistence so
     // plugins (magic-context) can mutate {message, parts} into history.
     // Fidelity note: only the REAL prompt flow fires it — upstream's
@@ -2226,6 +2253,21 @@ pub async fn run_prompt_with(
         if let Some(p) = out.get("parts").and_then(|p| p.as_array()) {
             user_parts = p.to_vec();
         }
+        // A hook may replace `message` wholesale. Keep the client correlation
+        // metadata (Paseo's paseoClientMessageId) that the caller sent; a hook
+        // that explicitly kept or replaced it wins.
+        if let Some(metadata) = req.metadata.as_ref().filter(|v| !v.is_null())
+            && user_info.get("metadata").is_none()
+        {
+            user_info["metadata"] = metadata.clone();
+        }
+        // `Session.Message.User.metadata` is an object. A hook may write null
+        // or another shape; drop it rather than projecting an invalid body.
+        if user_info.get("metadata").is_some_and(|v| !v.is_object())
+            && let Some(map) = user_info.as_object_mut()
+        {
+            map.remove("metadata");
+        }
     }
     if opts.persist_user {
         insert_message(
@@ -2255,12 +2297,20 @@ pub async fn run_prompt_with(
         )?;
     }
     if opts.persist_user {
-        emit_durable(
+        // Keep the v2-only prompt metadata off the durable event (v1
+        // EventMessageUpdated.info is the frozen UserMessage, which forbids
+        // it); it rides the live plain frame and the stored message instead.
+        let mut event_info = user_info.clone();
+        let live_metadata = event_info
+            .as_object_mut()
+            .and_then(|m| m.remove("metadata"));
+        emit_durable_with_metadata(
             ctx,
             writer,
             session_id,
             "message.updated",
-            json!({"sessionID": session_id, "info": user_info}),
+            json!({"sessionID": session_id, "info": event_info}),
+            live_metadata,
             &mut seq,
         )?;
         for part in &user_parts {

@@ -192,6 +192,10 @@ pub struct PromptRequest {
     pub system: Option<String>,
     pub variant: Option<String>,
     pub parts: Vec<Value>,
+    /// v2-only `PromptInput.metadata`; not part of the v1 wire (see
+    /// `WIRE_KEYS`/`decode`), carried to the stored user message by v2
+    /// admission. Defaults to `None` for every v1 constructor.
+    pub metadata: Option<Value>,
 }
 
 impl PromptRequest {
@@ -734,7 +738,7 @@ impl V2PromptInput {
             path.pop();
         }
         // skills + metadata ride through opaquely (instruction/skill routing
-        // consumes them in P3/P4; the decoder only pins presence + shape).
+        // consumes them in P3/P4; the decoder pins presence + shape).
         if let Some(x) = map.get("skills") {
             path.push(Seg::Key("skills"));
             match x {
@@ -744,7 +748,13 @@ impl V2PromptInput {
             path.pop();
         }
         if let Some(x) = map.get("metadata") {
-            req.metadata = Some(x.clone());
+            path.push(Seg::Key("metadata"));
+            match x {
+                Value::Null => {}
+                Value::Object(_) => req.metadata = Some(x.clone()),
+                other => return Err(type_err("object", true, other, &path)),
+            }
+            path.pop();
         }
         if let Some(x) = map.get("delivery") {
             path.push(Seg::Key("delivery"));
@@ -1175,6 +1185,16 @@ mod wire_tests {
         assert_eq!(
             v2err(&json!({"text": "x", "skills": {}})),
             r#"Expected array | null, got {}"#.to_string() + "\n  at [\"skills\"]"
+        );
+        assert_eq!(
+            v2err(&json!({"text": "x", "metadata": "bad"})),
+            r#"Expected object | null, got "bad""#.to_string() + "\n  at [\"metadata\"]"
+        );
+        assert_eq!(
+            V2PromptInput::decode(&json!({"text": "x", "metadata": null}))
+                .unwrap()
+                .metadata,
+            None
         );
         // valid: id, delivery null, files+agents+skills+metadata
         let ok = V2PromptInput::decode(&json!({
