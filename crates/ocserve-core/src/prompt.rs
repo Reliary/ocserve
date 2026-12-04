@@ -335,12 +335,14 @@ pub(crate) fn message_tokens(u: &Usage) -> Value {
 }
 
 /// Emit a durable event: persist to ring, publish plain frame + sync twin.
-/// `seq` is a session-local counter seeded once (avoids re-opening readers).
+/// `seq` is advanced from the allocated durable seq for callers that still
+/// thread the counter; the stored seq (not a local guess) is authoritative.
 ///
-/// V2-PLAN.md P2: this is the single emission choke alongside
-/// `emit_durable_http` — both flow through `ocserve_store::emit_event`, which
-/// stamps the versioned durable type (`type@v1`) and mints the stable id from
-/// the allocated seq. One write, two grammars (D5).
+/// V2-PLAN.md P2: this is one of the two emission chokes (alongside
+/// `emit_durable_http`). Both go through `ocserve_store::append_versioned`,
+/// which stamps the versioned durable type (`type@v1`) and returns the
+/// allocated seq, so the live id/envelope and the stored row agree. One write,
+/// two grammars (D5).
 pub(crate) fn emit_durable(
     ctx: &PromptContext,
     writer: &ocserve_store::Writer,
@@ -2250,6 +2252,21 @@ pub async fn run_prompt_with(
         }
         if let Some(p) = out.get("parts").and_then(|p| p.as_array()) {
             user_parts = p.to_vec();
+        }
+        // A hook may replace `message` wholesale. Keep the client correlation
+        // metadata (Paseo's paseoClientMessageId) that the caller sent; a hook
+        // that explicitly kept or replaced it wins.
+        if let Some(metadata) = req.metadata.as_ref().filter(|v| !v.is_null())
+            && user_info.get("metadata").is_none()
+        {
+            user_info["metadata"] = metadata.clone();
+        }
+        // `Session.Message.User.metadata` is an object. A hook may write null
+        // or another shape; drop it rather than projecting an invalid body.
+        if user_info.get("metadata").is_some_and(|v| !v.is_object())
+            && let Some(map) = user_info.as_object_mut()
+        {
+            map.remove("metadata");
         }
     }
     if opts.persist_user {

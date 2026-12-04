@@ -2329,9 +2329,17 @@ pub fn start_plugin_event_pump(st: &Arc<AppState>) {
                     let Ok(v) = serde_json::from_str::<Value>(&frame_str) else {
                         continue;
                     };
-                    let Some(payload) = v.get("payload").cloned() else {
+                    let Some(mut payload) = v.get("payload").cloned() else {
                         continue;
                     };
+                    // The plugin `event` hook receives the frozen v1 payload
+                    // {id,type,properties}. `durable` and the v2-only user
+                    // message `metadata` are internal live-frame fields (the
+                    // SSE encoders strip them for v1); never forward them.
+                    if let Some(map) = payload.as_object_mut() {
+                        map.remove("durable");
+                        map.remove("metadata");
+                    }
                     // Handle + drop: event delivery must not hold the sidecar
                     // while a plugin hook elsewhere awaits (2026-10-22 class).
                     let handle = { plug.lock().await.handle() };
@@ -6153,8 +6161,10 @@ fn encode_event_frame(stored: &str, fmt: EventFormat) -> Option<String> {
         // Durable live frames carry v2-only fields (`durable`, and
         // `metadata` for a user message) inside `payload`. They must never
         // reach the frozen v1 GlobalEvent, so strip them before pass-through.
-        // Non-durable frames are still returned byte-identical.
-        if !stored.contains("\"durable\"") && !stored.contains("\"metadata\"") {
+        // `durable` is emitted only by `durable_frame` and any `metadata` rides
+        // alongside it, so one marker is enough and ordinary v1 frames (e.g.
+        // tool parts with `state.metadata`) still take the byte-identical path.
+        if !stored.contains("\"durable\"") {
             let v: Value = serde_json::from_str(stored).ok()?;
             v.get("payload")?; // a v2 twin is not a GlobalEvent
             return Some(stored.to_string());
@@ -6202,7 +6212,10 @@ fn encode_event_frame(stored: &str, fmt: EventFormat) -> Option<String> {
             }
             // v2-only message metadata (the v1 event log stores the clean
             // UserMessage; the live v2 frame carries the prompt echo).
-            if let Some(metadata) = payload.get("metadata") {
+            // `MessageUpdated` declares an optional top-level `metadata`
+            // object; the user message copy is what Paseo matches so the two
+            // stay identical.
+            if let Some(metadata) = payload.get("metadata").filter(|v| v.is_object()) {
                 frame["metadata"] = metadata.clone();
                 if let Some(info) = frame
                     .pointer_mut("/data/info")
