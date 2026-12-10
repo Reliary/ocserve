@@ -2630,3 +2630,228 @@ export const hook = async () => ({
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod runtime_program_tests {
+    use super::*;
+
+    /// The probe mirrors `Sidecar::spawn`'s resolution so the argv below is the
+    /// exact shape the spawn code builds (commit 2 switches it to the shared
+    /// production helper; the test assertions do not change).
+    fn probe_program() -> Result<String, String> {
+        let runtime = crate::plugin_runtime();
+        match crate::which(runtime.program()) {
+            Some(p) => Ok(p.to_string_lossy().into_owned()),
+            None => Ok(runtime.program().to_string()),
+        }
+    }
+
+    /// Run this same test binary as a child with a controlled PATH/HOME so the
+    /// resolution runs in a fresh process (no process-global env mutation,
+    /// edition 2024 has no safe `set_var`).
+    fn run_probe(path: &str, home: &Path) -> String {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .env("PATH", path)
+            .env("HOME", home)
+            .env("OCSERVE_HOME", home)
+            .env("USERPROFILE", home)
+            .env("OCSERVE_PLUGIN_RUNTIME", "node")
+            .env("OCSERVE_SPAWN_PROBE", "1")
+            .arg("runtime_program_tests::spawn_program_probe")
+            .arg("--nocapture")
+            .output()
+            .expect("probe runs");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    #[test]
+    fn spawn_program_probe() {
+        if std::env::var_os("OCSERVE_SPAWN_PROBE").is_none() {
+            return;
+        }
+        match probe_program() {
+            Ok(program) => {
+                let shape = ocserve_store::cgroup::contained(&program, "plugin");
+                let mut argv = vec![shape.program.clone()];
+                argv.extend(shape.prefix.iter().cloned());
+                println!("PROGRAM={program}");
+                println!("ARGV={argv:?}");
+            }
+            Err(e) => println!("ERROR={e}"),
+        }
+    }
+
+    /// K-PLUGIN-RUNTIME-RESOLVE: with a PATH that has no node (the exact PATH
+    /// of a plain ssh shell on ideapad5, where `doctor --plugins` fails) the
+    /// spawn must resolve to an absolute program or fail with a NAMED error.
+    /// Today it silently returns the bare name `node` -> fails here.
+    #[test]
+    fn spawn_program_is_absolute_or_fails_named() {
+        // Hermetic stand-in for the ssh PATH on ideapad5
+        // (/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:...),
+        // which has no node. An EMPTY dir is used so the test is independent
+        // of whichever node happens to be installed on the test machine.
+        let home = tempfile::tempdir().expect("temp home");
+        let no_node_path = home.path().to_string_lossy().into_owned();
+        let out = run_probe(&no_node_path, home.path());
+        let absolute = out
+            .lines()
+            .find_map(|l| l.strip_prefix("PROGRAM="))
+            .is_some_and(|p| p.starts_with('/'));
+        let named = out
+            .lines()
+            .find_map(|l| l.strip_prefix("ERROR="))
+            .is_some_and(|e| e.contains("D-PLUGIN-RUNTIME-NOT-FOUND"));
+        assert!(
+            absolute || named,
+            "a missing runtime must never become a bare program handed to sh: {out}"
+        );
+    }
+
+    /// Control: when the runtime IS on PATH, resolution is absolute and the
+    /// contained argv preserves that absolute path (the healthy service case).
+    #[test]
+    fn spawn_program_is_absolute_when_runtime_is_on_path() {
+        let home = tempfile::tempdir().expect("temp home");
+        let bin = tempfile::tempdir().expect("temp bin");
+        let fake = bin.path().join("node");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").expect("fake node");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+                .expect("fake node executable");
+        }
+        let path = format!("{}:/usr/bin:/bin", bin.path().display());
+        let out = run_probe(&path, home.path());
+        let program = out
+            .lines()
+            .find_map(|l| l.strip_prefix("PROGRAM="))
+            .expect("probe printed an absolute program");
+        assert!(program.starts_with('/'), "expected absolute program: {out}");
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("ARGV=") && l.contains(program)),
+            "contained argv must carry the absolute program: {out}"
+        );
+    }
+
+    /// Negative control: the exact bare-name argv the old fallback produced
+    /// makes the containment shell fail with 127, `exec: node: not found`.
+    /// This pins the failure mechanism the regression test above guards.
+    #[test]
+    fn bare_program_fails_in_containment_shell() {
+        let empty_path = tempfile::tempdir().expect("empty PATH dir");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(ocserve_store::cgroup::WRAPPER)
+            .arg("sh")
+            .arg("node")
+            .arg("--version")
+            .env("PATH", empty_path.path())
+            .output()
+            .expect("wrapper runs");
+        assert_eq!(out.status.code(), Some(127), "bare program must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("node: not found"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v2_event_subscribe_tests {
+    use super::*;
+
+    fn runtime_or_panic() {
+        assert!(
+            crate::which(crate::plugin_runtime().program()).is_some(),
+            "plugin-runtime binary ({}) required for plugin-host tests",
+            crate::plugin_runtime().program()
+        );
+    }
+
+    /// K-V2-EVENT-SUBSCRIBE: the exact subscriber shape used by the real
+    /// `orca-opencode-status` plugin (upstream's async-iterator options object)
+    /// must be rejected AT REGISTRATION with the named divergence, not stored
+    /// and then called as a function on every bus event.
+    #[tokio::test]
+    async fn v2_event_subscribe_rejects_non_function_at_registration() -> anyhow::Result<()> {
+        runtime_or_panic();
+        let dir = tempfile::tempdir()?;
+        let entry = dir.path().join("bad_sub.mjs");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "badsub",
+  setup: async (ctx) => {
+    const results = {};
+    try {
+      // EXACT shape from orca-opencode-status.normalized.mjs:885.
+      await ctx.event.subscribe({ signal: new AbortController().signal });
+      results.rejected = false;
+    } catch (e) {
+      results.rejected = true;
+      results.message = String((e && e.message) || e);
+    }
+    await ctx.rpc.register({ id: "probe" }, { results: async () => results });
+  },
+};"#,
+        )?;
+        let host = materialize_host(&dir.path().join("host"))?;
+        let mut sc = Sidecar::spawn(&host, "http://127.0.0.1:9", "/work").await?;
+        let input = json!({"directory": "/work", "serverUrl": "http://127.0.0.1:9"});
+        sc.load("badsub", &entry, &input, &Value::Null).await?;
+        let r = sc.rpc_call("probe", "results", json!({})).await?;
+        assert_eq!(
+            r["output"]["rejected"], true,
+            "non-function must be rejected at setup: {r}"
+        );
+        let msg = r["output"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("D-V2-EVENT-SUBSCRIBE"),
+            "named divergence expected: {msg}"
+        );
+        sc.shutdown().await;
+        Ok(())
+    }
+
+    /// Control: a genuine function subscriber still receives bus events, so
+    /// the fix cannot be a blanket refusal of `event.subscribe`.
+    #[tokio::test]
+    async fn v2_event_subscribe_valid_callback_still_receives_events() -> anyhow::Result<()> {
+        runtime_or_panic();
+        let dir = tempfile::tempdir()?;
+        let entry = dir.path().join("good_sub.mjs");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "goodsub",
+  setup: async (ctx) => {
+    const seen = [];
+    await ctx.event.subscribe(async (ev) => { seen.push(ev.type); });
+    await ctx.rpc.register({ id: "probe" }, { seen: async () => seen });
+  },
+};"#,
+        )?;
+        let host = materialize_host(&dir.path().join("host"))?;
+        let mut sc = Sidecar::spawn(&host, "http://127.0.0.1:9", "/work").await?;
+        let input = json!({"directory": "/work", "serverUrl": "http://127.0.0.1:9"});
+        sc.load("goodsub", &entry, &input, &Value::Null).await?;
+        sc.emit_event(json!({"id": "e1", "type": "session.created", "properties": {}}))
+            .await?;
+        let r = sc.rpc_call("probe", "seen", json!({})).await?;
+        let seen = r["output"].as_array().expect("seen array");
+        assert!(
+            seen.iter().any(|v| v.as_str() == Some("session.created")),
+            "valid callback must still receive the event: {r}"
+        );
+        sc.shutdown().await;
+        Ok(())
+    }
+}
