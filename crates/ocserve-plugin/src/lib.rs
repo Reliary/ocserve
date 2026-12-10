@@ -741,6 +741,27 @@ pub fn plugin_runtime() -> PluginRuntime {
     }
 }
 
+/// Resolve the runtime to an ABSOLUTE program, or fail with a named error.
+///
+/// A bare name is never acceptable: `cgroup::contained` hands the program to a
+/// child `sh -c … exec "$@"`, which repeats the PATH lookup in the CHILD's
+/// environment. `ocserve doctor --plugins` from a plain shell has no nvm bin
+/// on PATH, so the old bare-name fallback produced
+/// `sh: 1: exec: node: not found` / exit 127 and a respawn loop (ideapad5,
+/// 2026-12-10). Failing here gives the operator an actionable error at the
+/// spawn site instead of a cryptic shell failure in a child (K-PLUGIN-RUNTIME-
+/// RESOLVE, D-PLUGIN-RUNTIME-NOT-FOUND).
+pub(crate) fn runtime_program(runtime: PluginRuntime) -> Result<String> {
+    which(runtime.program())
+        .map(|p| p.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            anyhow!(
+                "D-PLUGIN-RUNTIME-NOT-FOUND: cannot resolve plugin runtime '{}' on PATH or ~/.bun/bin; install the runtime or set OCSERVE_PLUGIN_RUNTIME to an installed one",
+                runtime.program()
+            )
+        })
+}
+
 #[derive(Clone)]
 struct SpawnArgs {
     host_path: PathBuf,
@@ -754,17 +775,52 @@ impl Sidecar {
         // dies first on memcg pressure (ensure_alive respawns it) instead
         // of the main service.
         let runtime = crate::plugin_runtime();
-        // absolute path (systemd PATH may lack ~/.bun/bin); fall back to the
-        // bare name so a PATH-only environment still resolves
-        let program = which(runtime.program())
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| runtime.program().to_string());
+        // Absolute or a NAMED error — never a bare name (see runtime_program).
+        let program = crate::runtime_program(runtime)?;
         // Containment (SRE §5.2): the child moves itself into kids/plugin and
         // raises its oom_score_adj before exec, so a memcg kill takes the
         // sidecar (ensure_alive respawns it) instead of the server.
         let shape = ocserve_store::cgroup::contained(&program, "plugin");
-        let mut cmd = Command::new(&shape.program);
-        cmd.args(&shape.prefix);
+        // ONE bounded argv (max 8 slots) is both spawned and logged: raising
+        // RUST_LOG=ocserve_plugin=debug now shows the exact argv the child
+        // shell receives — the diagnostic the ideapad5 report asked for.
+        let mut argv: Vec<std::ffi::OsString> = Vec::with_capacity(8);
+        argv.push(shape.program.clone().into());
+        argv.extend(shape.prefix.iter().map(|s| s.clone().into()));
+        match runtime {
+            // Bun (upstream's own plugin runtime): real bun:sqlite + TS
+            // plugins load; `--smol` trades GC frequency for a lower RSS
+            // floor. No V8 --max-old-space knobs exist here.
+            PluginRuntime::Bun => {
+                argv.push("--smol".into());
+            }
+            // Node (fallback when bun is absent): V8 heap cap (env-tunable).
+            // Default raised64→128 after the LIVE battery (2026-10-03): with
+            // the real plugin set the sidecar OOM-killed at64 (observed boot
+            // death → hooks broken-piped until restart). Measured
+            // 64/128/192/256: RSS flat ~145-148MB either way (native
+            // dominates; heap cap only binds when heap actually grows).
+            PluginRuntime::Node => {
+                argv.push(
+                    format!(
+                        "--max-old-space-size={}",
+                        std::env::var("OCSERVE_PLUGIN_HEAP_MB")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(128)
+                    )
+                    .into(),
+                );
+                argv.push("--max-semi-space-size=2".into());
+            }
+        }
+        argv.push(host_path.as_os_str().to_os_string());
+        tracing::debug!(
+            "plugin host spawn: runtime={} program={program} argv={argv:?}",
+            runtime.program()
+        );
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
         // `ctx.app.version` must match the running server, not a literal in the
         // shim (it said 0.3.1 through 0.6.x). Env keeps the host script
         // version-agnostic.
@@ -777,32 +833,7 @@ impl Sidecar {
                 cmd.env_remove(ocserve_store::cgroup::ENV);
             }
         }
-        match runtime {
-            // Bun (upstream's own plugin runtime): real bun:sqlite + TS
-            // plugins load; `--smol` trades GC frequency for a lower RSS
-            // floor. No V8 --max-old-space knobs exist here.
-            PluginRuntime::Bun => {
-                cmd.arg("--smol");
-            }
-            // Node (fallback when bun is absent): V8 heap cap (env-tunable).
-            // Default raised64→128 after the LIVE battery (2026-10-03): with
-            // the real plugin set the sidecar OOM-killed at64 (observed boot
-            // death → hooks broken-piped until restart). Measured
-            // 64/128/192/256: RSS flat ~145-148MB either way (native
-            // dominates; heap cap only binds when heap actually grows).
-            PluginRuntime::Node => {
-                cmd.arg(format!(
-                    "--max-old-space-size={}",
-                    std::env::var("OCSERVE_PLUGIN_HEAP_MB")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(128)
-                ));
-                cmd.arg("--max-semi-space-size=2");
-            }
-        }
-        cmd.arg(host_path)
-            .stdin(std::process::Stdio::piped())
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true);
@@ -2635,15 +2666,10 @@ export const hook = async () => ({
 mod runtime_program_tests {
     use super::*;
 
-    /// The probe mirrors `Sidecar::spawn`'s resolution so the argv below is the
-    /// exact shape the spawn code builds (commit 2 switches it to the shared
-    /// production helper; the test assertions do not change).
+    /// The probe calls the SAME production helper `Sidecar::spawn` uses, so
+    /// the argv below is the exact shape the spawn code builds.
     fn probe_program() -> Result<String, String> {
-        let runtime = crate::plugin_runtime();
-        match crate::which(runtime.program()) {
-            Some(p) => Ok(p.to_string_lossy().into_owned()),
-            None => Ok(runtime.program().to_string()),
-        }
+        crate::runtime_program(crate::plugin_runtime()).map_err(|e| format!("{e:#}"))
     }
 
     /// Run this same test binary as a child with a controlled PATH/HOME so the
@@ -2656,7 +2682,7 @@ mod runtime_program_tests {
             .env("OCSERVE_HOME", home)
             .env("USERPROFILE", home)
             .env("OCSERVE_PLUGIN_RUNTIME", "node")
-            .env("OCSERVE_SPAWN_PROBE", "1")
+            .env("PLUGIN_SPAWN_PROBE", "1")
             .arg("runtime_program_tests::spawn_program_probe")
             .arg("--nocapture")
             .output()
@@ -2670,7 +2696,7 @@ mod runtime_program_tests {
 
     #[test]
     fn spawn_program_probe() {
-        if std::env::var_os("OCSERVE_SPAWN_PROBE").is_none() {
+        if std::env::var_os("PLUGIN_SPAWN_PROBE").is_none() {
             return;
         }
         match probe_program() {
