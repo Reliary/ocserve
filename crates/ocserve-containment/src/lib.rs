@@ -752,6 +752,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_escaping_relative_path_is_escape_not_io() {
+        // Parity with Linux RESOLVE_BENEATH: a relative path that lexically
+        // escapes the base is refused as Escape even when the target does
+        // not exist. The portable verify-after-open path used to return Io
+        // (ENOENT) for a missing escape target, which callers such as
+        // /file/content map to an empty 200 instead of the required 400.
+        let root = tmp();
+        let base = root.path().join("base");
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/file.txt"), b"hi").unwrap();
+
+        for bad in [
+            "../missing.txt",
+            "sub/../../missing.txt",
+            "../../../etc/passwd",
+        ] {
+            match open_within(&base, bad, OpenKind::File) {
+                Err(OpenError::Escape) => {}
+                other => panic!(
+                    "{bad} must be Escape, got {:?}",
+                    other.map(|c| c.path().to_path_buf())
+                ),
+            }
+        }
+
+        // Control: a path that climbs but stays inside still opens.
+        assert!(open_within(&base, "sub/../sub/file.txt", OpenKind::File).is_ok());
+
+        // Create through an escaping path must be refused before anything
+        // is created outside the base.
+        assert!(matches!(
+            open_within(&base, "../created-evil.txt", OpenKind::Create),
+            Err(OpenError::Escape)
+        ));
+        assert!(
+            !root.path().join("created-evil.txt").exists(),
+            "escaping create landed outside the base"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_symlink_pointing_outside() {
