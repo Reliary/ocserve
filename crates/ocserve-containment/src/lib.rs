@@ -195,6 +195,36 @@ fn validate_platform_shape(raw: &str) -> Result<(), OpenError> {
     Ok(())
 }
 
+/// Lexical escape check for a relative path: track component depth and
+/// refuse as soon as a `..` would climb above the base.
+///
+/// This is a pre-open parity check, not the containment proof. Linux gets
+/// this refusal from `openat2(RESOLVE_BENEATH)` before existence is even
+/// considered; the portable verify-after-open path used to surface a
+/// missing escaping target as `Io(ENOENT)`, which callers map to an empty
+/// 200 / 404 instead of the required 400. It also stops an escaping
+/// `Create` from leaving an orphan file outside the base before the
+/// handle check runs. Symlink-mediated escapes are still caught by the
+/// handle verification in [`open_within`]; this check only decides the
+/// error kind for paths that are already outside by construction.
+fn relative_path_escapes_base(raw: &str) -> bool {
+    let mut depth: usize = 0;
+    for comp in Path::new(raw).components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
 /// Open `raw` beneath `base`, proving containment on the opened object.
 ///
 /// `raw` may be relative, absolute, empty or `.`. Absolute paths are allowed
@@ -202,6 +232,17 @@ fn validate_platform_shape(raw: &str) -> Result<(), OpenError> {
 /// previous implementation, but applied to the handle.
 pub fn open_within(base: &Path, raw: &str, kind: OpenKind) -> Result<Contained, OpenError> {
     validate_platform_shape(raw)?;
+
+    // Refuse a lexically escaping relative path before opening anything
+    // (see relative_path_escapes_base). Absolute paths are left to the
+    // handle verification below.
+    if !raw.is_empty()
+        && raw != "."
+        && !Path::new(raw).is_absolute()
+        && relative_path_escapes_base(raw)
+    {
+        return Err(OpenError::Escape);
+    }
 
     let canon_base = std::fs::canonicalize(base)?;
 

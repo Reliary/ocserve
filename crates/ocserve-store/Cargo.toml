@@ -19,10 +19,14 @@ serde_json.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 tracing.workspace = true
-libc.workspace = true
 sha2.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
+
+# Only the macOS `macos_rss` module uses libc (`task_info`); on Linux/Windows
+# the manifest would raise `unused_dependencies`. Target-scope it.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

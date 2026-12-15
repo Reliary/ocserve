@@ -60,7 +60,7 @@ fn outcome(enabled: bool, root: Option<PathBuf>) -> Partition {
 /// Outcome projection with the caller's uid supplied explicitly. Production
 /// obtains it from the host; fake-filesystem tests supply the fixture owner so
 /// they can exercise the Linux cgroup seam on Unix hosts without `/proc`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn outcome_with_uid(enabled: bool, root: Option<PathBuf>, uid: Option<u32>) -> Partition {
     match root {
         None => Partition::Unavailable("no-v2-cgroup"),

@@ -536,7 +536,8 @@ pub fn rss_of_pid(pid: u32) -> Option<i64> {
 /// Narrow Darwin FFI seam for the current process's resident size.
 ///
 /// `libc` exposes Mach `task_info` as an unsafe raw-pointer API with no safe
-/// wrapper. The crate README documents this as its sole production unsafe module.
+/// wrapper; it is a macOS-only target dependency. The crate README documents
+/// this as its sole production unsafe module.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos_rss {
