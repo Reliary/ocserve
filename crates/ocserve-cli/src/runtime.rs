@@ -17,6 +17,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use ocserve_http::LlmRegistry;
+use ocserve_store::foreign_credentials_enabled;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -616,18 +617,8 @@ pub fn opencode_auth_db_path_for(home: &Path, xdg_data_home: Option<&Path>) -> s
     ocserve_store::platform::opencode_data_dir_for(home, xdg_data_home).join("opencode.db")
 }
 
-/// Kill switch for the foreign credential read (`OCSERVE_OPENCODE_CREDENTIALS=0`
-/// disables it, mirroring `OCSERVE_LEGACY_SYNC`). Pure over the raw env value
-/// so tests cannot race on process env.
-fn foreign_credentials_enabled(raw: Option<String>) -> bool {
-    !matches!(
-        raw.as_deref().map(str::trim),
-        Some("0" | "false" | "off" | "no")
-    )
-}
-
-fn read_opencode_credentials(db: &Path) -> BTreeMap<String, String> {
-    if !foreign_credentials_enabled(std::env::var("OCSERVE_OPENCODE_CREDENTIALS").ok()) {
+fn read_opencode_credentials(db: &Path, enabled: bool) -> BTreeMap<String, String> {
+    if !enabled {
         return BTreeMap::new();
     }
     match ocserve_store::opencode_credential_keys(db) {
@@ -655,9 +646,12 @@ fn read_opencode_credentials(db: &Path) -> BTreeMap<String, String> {
     }
 }
 
-/// The auth-related watch inputs (legacy auth.json, own overlay, foreign
-/// credential DB), pure over explicit paths so tests can pin XDG precedence
-/// without touching process env.
+/// The auth-related GENERIC watch inputs (legacy auth.json, own overlay),
+/// pure over explicit paths so tests can pin XDG precedence without touching
+/// process env. The foreign credential DB is deliberately NOT here: it is a
+/// growing shared SQLite file whose session writes would content-hash the
+/// whole DB and reload on every OpenCode write. It is watched only through
+/// the bounded key fingerprint (`watch.opencode_auth_db`).
 fn auth_watch_paths(
     home: &Path,
     xdg_data_home: Option<&Path>,
@@ -666,7 +660,6 @@ fn auth_watch_paths(
     vec![
         ocserve_store::platform::opencode_data_dir_for(home, xdg_data_home).join("auth.json"),
         data_dir.join("auth-overlay.json"),
-        opencode_auth_db_path_for(home, xdg_data_home),
     ]
 }
 
@@ -1356,8 +1349,16 @@ impl Runtime {
         // (caught by the differential replay, 2026-11-12).
         let auth = load_auth_with(data_dir, test_root)?;
         let cache = load_catalog(&cache_path, &catalog_cfg, &auth, data_dir);
-        let opencode_credentials =
-            read_opencode_credentials(&opencode_auth_db_path(Path::new(&home)));
+        // Test seam: with a test root the foreign DB resolves INSIDE it, so a
+        // test can never read the developer's real credential database.
+        let foreign_db = match test_root {
+            Some(r) => r.join("opencode.db"),
+            None => opencode_auth_db_path(Path::new(&home)),
+        };
+        let opencode_credentials = read_opencode_credentials(
+            &foreign_db,
+            foreign_credentials_enabled(std::env::var("OCSERVE_OPENCODE_CREDENTIALS").ok()),
+        );
         Self::from_parts_with_opencode_credentials(
             data_dir,
             raw_config,
@@ -1381,8 +1382,10 @@ impl Runtime {
             data_dir,
         );
         let home = std::env::var("HOME").unwrap_or_default();
-        let opencode_credentials =
-            read_opencode_credentials(&opencode_auth_db_path(Path::new(&home)));
+        let opencode_credentials = read_opencode_credentials(
+            &opencode_auth_db_path(Path::new(&home)),
+            foreign_credentials_enabled(std::env::var("OCSERVE_OPENCODE_CREDENTIALS").ok()),
+        );
         Self::from_parts_with_opencode_credentials(
             data_dir,
             config,
@@ -2121,7 +2124,12 @@ impl Runtime {
         for (pid, key) in &self.opencode_credentials {
             match endpoints.get_mut(pid) {
                 Some(slot) => {
-                    if slot.1.is_empty() {
+                    // The keyless public-tier placeholder ("public" for the
+                    // built-in `opencode` provider) is not a credential: a
+                    // foreign key must replace it, or paid models stay
+                    // advertised as keyed while requests authenticate public.
+                    let placeholder = pid == "opencode" && slot.1 == "public";
+                    if slot.1.is_empty() || placeholder {
                         slot.1 = key.clone();
                     }
                 }
@@ -2710,9 +2718,12 @@ mod tests {
         );
         assert_eq!(opencode_auth_db_path_for(home.path(), Some(xdg.path())), db);
         assert_eq!(
-            read_opencode_credentials(&opencode_auth_db_path_for(home.path(), Some(xdg.path())))
-                .get("openai")
-                .map(String::as_str),
+            read_opencode_credentials(
+                &opencode_auth_db_path_for(home.path(), Some(xdg.path())),
+                true
+            )
+            .get("openai")
+            .map(String::as_str),
             Some("xdg-db-key")
         );
         let paths = auth_watch_paths(home.path(), Some(xdg.path()), data_dir.path());
@@ -2721,8 +2732,8 @@ mod tests {
             "XDG auth.json must be watched: {paths:?}"
         );
         assert!(
-            paths.contains(&db),
-            "foreign credential DB must be watched: {paths:?}"
+            !paths.contains(&db),
+            "foreign credential DB must not be in generic watch paths: {paths:?}"
         );
         assert!(
             paths
@@ -3502,6 +3513,72 @@ mod provider_key_tests {
         );
     }
 
+    /// Built-in `opencode` keyless endpoint carries the `"public"` placeholder,
+    /// not a credential: a foreign key must replace it, otherwise paid models
+    /// stay advertised as keyed while requests authenticate as public.
+    #[test]
+    fn foreign_key_fills_opencode_public_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = json!({
+            "opencode": {
+                "api": "https://opencode.ai/zen/v1",
+                "npm": "@ai-sdk/openai-compatible",
+                "models": {"free-model": {"name": "Free Model", "cost": {"input": 0, "output": 0}}}
+            }
+        });
+        let foreign: std::collections::BTreeMap<String, String> =
+            [("opencode".to_string(), "foreign-opencode-key".to_string())]
+                .into_iter()
+                .collect();
+        let rt = Runtime::from_parts_with_opencode_credentials(
+            dir.path(),
+            json!({}),
+            json!({}),
+            cache,
+            foreign,
+        )
+        .unwrap();
+        let reg = rt.llm_registry().unwrap();
+        assert_eq!(
+            reg.endpoints.get("opencode").map(|(_, k)| k.as_str()),
+            Some("foreign-opencode-key"),
+            "foreign key must replace the keyless public placeholder"
+        );
+    }
+
+    /// Kill switch suppresses the foreign read itself, not just parsing:
+    /// with enabled=false the DB is never consulted.
+    #[test]
+    fn foreign_credentials_kill_switch_suppresses_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = ocserve_store::pragma::create_new(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                value TEXT NOT NULL,
+                active INTEGER,
+                time_updated INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO credential (id, integration_id, value, active, time_updated)
+             VALUES ('k', 'opencode-go', ?1, 1, 1)",
+            rusqlite::params![r#"{"type":"key","key":"secret-key"}"#],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(read_opencode_credentials(&db, false).is_empty());
+        assert_eq!(
+            read_opencode_credentials(&db, true)
+                .get("opencode-go")
+                .map(String::as_str),
+            Some("secret-key")
+        );
+    }
+
     /// #63 kill switch: OCSERVE_OPENCODE_CREDENTIALS=0 disables the foreign
     /// read entirely (pure helper so parallel tests cannot race on env).
     #[test]
@@ -3512,8 +3589,23 @@ mod provider_key_tests {
         assert!(!foreign_credentials_enabled(
             Some("false").map(ToOwned::to_owned)
         ));
+        assert!(!foreign_credentials_enabled(
+            Some("off").map(ToOwned::to_owned)
+        ));
+        assert!(!foreign_credentials_enabled(
+            Some("no").map(ToOwned::to_owned)
+        ));
+        assert!(!foreign_credentials_enabled(
+            Some(" 0 ").map(ToOwned::to_owned)
+        ));
+        assert!(!foreign_credentials_enabled(
+            Some(" false ").map(ToOwned::to_owned)
+        ));
         assert!(foreign_credentials_enabled(
             Some("1").map(ToOwned::to_owned)
+        ));
+        assert!(foreign_credentials_enabled(
+            Some("yes").map(ToOwned::to_owned)
         ));
         assert!(foreign_credentials_enabled(None));
     }
