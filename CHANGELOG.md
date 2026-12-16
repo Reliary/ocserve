@@ -163,6 +163,17 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   ocserve serving stale reads until restart. A long-lived reader now polls
   `PRAGMA data_version` and advances the epoch on an external commit
   (`ocserve_external_commit_total`).
+- The snapshot integration harness waited on the wrong signal. It polled the
+  worktree file, then called `POST /session/{id}/revert`; that route takes the
+  same per-session prompt lock the turn holds, so a turn still finishing got
+  `409` (the correct `mapBusy` behaviour) and the nightly reported three
+  failures on a healthy server. The driver now waits for `/session/status` to
+  report the session idle.
+- The provider-boundary harness now names the cause of a boot failure. A stale
+  process holding its fixed port made the vendored freeze exit with only
+  `ServeError`, which surfaced as "freeze never became healthy"; a preflight
+  names the holding pid and command, and a failed arm reports its exit code.
+
 
 ### Dependencies
 - Bumped `boring`/`boring-sys` 5.5.1 -> 5.6.0 (the zen free-tier TLS lane),

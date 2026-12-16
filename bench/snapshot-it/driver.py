@@ -86,6 +86,28 @@ def wait_health():
     return False
 
 
+def wait_idle(sid, timeout=90.0):
+    """Wait until the server reports the session NOT busy.
+
+    Why this exists (2026-12-08 nightly): the driver polled the FILE on disk and
+    then called revert. The edit landing on disk does not mean the turn has
+    finished, and `POST /session/{id}/revert` takes the same per-session prompt
+    lock the turn holds, so revert answered 409 (the correct upstream
+    mapBusy behaviour) whenever the turn still held it. The observable that
+    actually gates revert is `/session/status`, so wait on that.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            st, body = http_json("GET", "/session/status", timeout=5)
+            if st == 200 and isinstance(body, dict) and sid not in body:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
 def read_a():
     with open(os.path.join(WORK, "a.txt")) as f:
         return f.read()
@@ -156,6 +178,9 @@ def main():
     # diff route returns JSON (not SPA HTML)
     st, body = http_json("GET", f"/session/{sid}/diff?messageID={umid}")
     check(isinstance(body, (list, dict)), f"GET /session/{{id}}/diff is JSON (got {st})")
+
+    # The edit landing on disk is NOT the turn finishing (see wait_idle).
+    check(wait_idle(sid), "session reached idle before revert")
 
     # revert restores the pre-turn bytes
     st, info = http_json("POST", f"/session/{sid}/revert", {"messageID": umid})

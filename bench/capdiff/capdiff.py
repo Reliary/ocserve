@@ -387,6 +387,71 @@ def diff(a, b, path="$", out=None):
 
 # ---------------------------------------------------------------- http helpers
 
+def port_busy(port):
+    """True when something already accepts connections on `port`.
+
+    This exists because a bind failure is INVISIBLE in the freeze arm: the
+    vendored binary prints only `Unexpected error / ServeError` with no cause,
+    so `capdiff` reported "freeze never became healthy" and the real reason
+    (a leftover server from an interrupted run, or another harness) took an
+    hour to find. 2026-12-08 nightly: exactly that.
+    """
+    import socket as _s
+    with _s.socket() as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def port_holders(port):
+    """Best-effort `ls -l /proc/*/fd` scan: the pid+cmdline holding `port`.
+
+    Only used for the error message; empty on hosts where it cannot run.
+    """
+    import glob
+    out = []
+    try:
+        for fd in glob.glob("/proc/[0-9]*/fd/*"):
+            try:
+                if os.readlink(fd) == f"socket:[{_socket_inode(port)}]":
+                    pid = fd.split("/")[2]
+                    cmd = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+                    out.append(f"{pid}: {cmd.decode(errors='replace').strip()[:80]}")
+            except OSError:
+                continue
+    except Exception:
+        return []
+    return out
+
+
+def _socket_inode(port):
+    for line in pathlib.Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        try:
+            local = int(parts[1].split(":")[1], 16)
+        except ValueError:
+            continue
+        if local == port and parts[3] == "0A":
+            return int(parts[9])
+    return -1
+
+
+def preflight_ports(ports):
+    busy = []
+    for name, port in ports:
+        if port_busy(port):
+            holders = port_holders(port)
+            busy.append(f"{name} port {port} is already in use"
+                        + (f" by {holders[0]}" if holders else ""))
+    if busy:
+        print("capdiff PREFLIGHT: " + "; ".join(busy), file=sys.stderr)
+        print("capdiff PREFLIGHT: stop the other process (or wait for the "
+              "previous run's port to clear), then re-run", file=sys.stderr)
+        return False
+    return True
+
+
 def wait_health(port, secs=40):
     for _ in range(secs * 2):
         try:
@@ -524,7 +589,15 @@ def run_arm(which, port, sink_port, scenarios, tmp, watcher):
     results = []
     try:
         if not wait_health(port):
-            raise RuntimeError(f"{which} never became healthy; see {which}.log")
+            rc = p.poll()
+            hint = ""
+            if rc is not None:
+                hint = f" (process exited rc={rc})"
+            raise RuntimeError(
+                f"{which} never became healthy{hint}; see {which}.log"
+                + ("" if rc is None else
+                   " — a vendored binary that exits with only `ServeError` is "
+                   "usually a bind conflict, so check the preflight output above"))
         for sc in scenarios:
             model = sc.get("model", "stub-1")
             agent = sc.get("agent")
@@ -726,6 +799,9 @@ def main():
     tmp = pathlib.Path(tempfile.mkdtemp(
         prefix="ocserve-capdiff.", dir=os.environ.get("TMPDIR", "/var/tmp")))
     print(f"capdiff: artifacts under {tmp}")
+    if not preflight_ports([("freeze", PORT_F), ("ocserve", PORT_R),
+                            ("freeze sink", SINK_F), ("ocserve sink", SINK_R)]):
+        return 2
     wf, wr = SseWatcher(PORT_F), SseWatcher(PORT_R)
     wf.start(); wr.start()
     try:
