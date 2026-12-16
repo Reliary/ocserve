@@ -97,7 +97,6 @@ pub fn trim_heap() -> bool {
 /// ~hourly with IDENTICAL bytes (fresh-TTL fetch) — mtime churn without a
 /// content change used to trigger a full reload (the proven warm-kill
 /// spike: 7 OOM kills on 2026-10-05, journal 17:01:33) for zero benefit.
-#[derive(Default)]
 pub struct WatchState {
     pub paths: Vec<PathBuf>,
     observed: HashMap<PathBuf, (Observed, u64)>,
@@ -105,17 +104,30 @@ pub struct WatchState {
     /// boot. Only the bounded key projection is fingerprinted.
     pub opencode_auth_db: Option<PathBuf>,
     opencode_auth_observed: Option<u64>,
+    /// Foreign-credential kill switch (`OCSERVE_OPENCODE_CREDENTIALS`),
+    /// resolved once by the CLI at boot (shared store parser) so tests set
+    /// it explicitly instead of racing process env.
+    pub opencode_auth_enabled: bool,
+}
+
+impl Default for WatchState {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            observed: HashMap::new(),
+            opencode_auth_db: None,
+            opencode_auth_observed: None,
+            opencode_auth_enabled: true,
+        }
+    }
 }
 
 /// Hash only the bounded active-key projection. OpenCode's DB also contains
 /// session history and may be large; reading/hashing the whole file here would
 /// violate the watcher memory and I/O bounds.
-fn opencode_credential_fingerprint(path: &std::path::Path) -> Option<u64> {
+fn opencode_credential_fingerprint(path: &std::path::Path, enabled: bool) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    if matches!(
-        std::env::var("OCSERVE_OPENCODE_CREDENTIALS").as_deref(),
-        Ok("0" | "false" | "off" | "no")
-    ) {
+    if !enabled {
         return None;
     }
     let keys = match ocserve_store::opencode_credential_keys(path) {
@@ -165,9 +177,13 @@ fn content_hash(p: &std::path::Path) -> u64 {
 /// Record current tuples for every watched path (call after each successful
 /// load AND once at boot so the first poll tick doesn't re-load fresh state).
 pub fn observe(st: &AppState) {
-    let (paths, opencode_auth_db) = {
+    let (paths, opencode_auth_db, opencode_auth_enabled) = {
         let w = st.watch.read();
-        (w.paths.clone(), w.opencode_auth_db.clone())
+        (
+            w.paths.clone(),
+            w.opencode_auth_db.clone(),
+            w.opencode_auth_enabled,
+        )
     };
     let observed = paths
         .iter()
@@ -175,7 +191,7 @@ pub fn observe(st: &AppState) {
         .collect();
     let opencode_auth_observed = opencode_auth_db
         .as_deref()
-        .and_then(opencode_credential_fingerprint);
+        .and_then(|p| opencode_credential_fingerprint(p, opencode_auth_enabled));
     let mut w = st.watch.write();
     w.observed = observed;
     w.opencode_auth_observed = opencode_auth_observed;
@@ -187,11 +203,24 @@ pub fn observe(st: &AppState) {
 /// in place, `result="skipped"` is counted, and NO reload is requested.
 /// Empty watch set → false (no-op).
 pub fn changed(st: &AppState) -> bool {
+    // Snapshot under the read lock and fingerprint OUTSIDE the write lock:
+    // the bounded projection opens SQLite synchronously (500 ms busy
+    // timeout) and must not stall watch writers on a tokio worker. The
+    // shared DB is never in `paths`, so session writes cannot trigger a
+    // reload here; an unreadable or kill-switched DB yields no fingerprint
+    // and leaves credential state unchanged.
+    let (paths, opencode_auth_db, opencode_auth_enabled) = {
+        let w = st.watch.read();
+        (
+            w.paths.clone(),
+            w.opencode_auth_db.clone(),
+            w.opencode_auth_enabled,
+        )
+    };
+    let credential_fingerprint = opencode_auth_db
+        .as_deref()
+        .and_then(|p| opencode_credential_fingerprint(p, opencode_auth_enabled));
     let mut w = st.watch.write();
-    if w.paths.is_empty() {
-        return false;
-    }
-    let paths = w.paths.clone();
     let mut any = false;
     for p in &paths {
         let tuple = stat_one(p);
@@ -219,8 +248,7 @@ pub fn changed(st: &AppState) -> bool {
             None => any = true,
         }
     }
-    if let Some(path) = w.opencode_auth_db.as_deref()
-        && let Some(current) = opencode_credential_fingerprint(path)
+    if let Some(current) = credential_fingerprint
         && w.opencode_auth_observed != Some(current)
     {
         any = true;
@@ -593,7 +621,12 @@ mod opencode_credential_watch_tests {
             );",
         )
         .unwrap();
-        let empty = opencode_credential_fingerprint(&db).unwrap();
+        let empty = opencode_credential_fingerprint(&db, true).unwrap();
+        assert_eq!(
+            opencode_credential_fingerprint(&db, false),
+            None,
+            "kill-switched fingerprint is None (no read, no reload)"
+        );
         conn.execute(
             "INSERT INTO credential (id, integration_id, value, active, time_updated)
              VALUES (?1, ?2, ?3, 0, 1)",
@@ -605,7 +638,7 @@ mod opencode_credential_watch_tests {
         )
         .unwrap();
         assert_eq!(
-            opencode_credential_fingerprint(&db),
+            opencode_credential_fingerprint(&db, true),
             Some(empty),
             "inactive keys do not trigger config rebuilds"
         );
@@ -619,7 +652,89 @@ mod opencode_credential_watch_tests {
             ],
         )
         .unwrap();
-        let active = opencode_credential_fingerprint(&db).unwrap();
+        let active = opencode_credential_fingerprint(&db, true).unwrap();
         assert_ne!(active, empty, "active-key changes are observed");
+    }
+
+    /// B1 regression: the shared DB is watched ONLY through the bounded
+    /// credential fingerprint. Session/message writes to that same DB must
+    /// not reload; an active-key change must; kill-switched or unreadable
+    /// DBs leave state unchanged.
+    #[test]
+    fn shared_db_session_writes_do_not_reload_but_credential_changes_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let auth_json = dir.path().join("auth.json");
+        std::fs::write(&auth_json, "{}").unwrap();
+        let conn = ocserve_store::pragma::create_new(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                value TEXT NOT NULL,
+                active INTEGER,
+                time_updated INTEGER
+            );
+             CREATE TABLE session (id TEXT PRIMARY KEY);
+             CREATE TABLE message (id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO session VALUES ('ses_x')", [])
+            .unwrap();
+
+        let st = AppState::new();
+        {
+            let mut w = st.watch.write();
+            w.paths = vec![auth_json];
+            w.opencode_auth_db = Some(db.clone());
+            w.opencode_auth_enabled = true;
+        }
+        observe(&st);
+        assert!(!changed(&st));
+
+        conn.execute("INSERT INTO message VALUES ('msg_1')", [])
+            .unwrap();
+        conn.execute("INSERT INTO session VALUES ('ses_y')", [])
+            .unwrap();
+        assert!(
+            !changed(&st),
+            "session writes to the shared DB must not trigger a reload"
+        );
+
+        conn.execute(
+            "INSERT INTO credential (id, integration_id, value, active, time_updated)
+             VALUES ('k1', 'opencode-go', ?1, 1, 1)",
+            rusqlite::params![r#"{"type":"key","key":"key-one"}"#],
+        )
+        .unwrap();
+        assert!(changed(&st), "an active-key change must trigger a reload");
+        observe(&st);
+        assert!(!changed(&st));
+
+        {
+            let mut w = st.watch.write();
+            w.opencode_auth_enabled = false;
+        }
+        conn.execute(
+            "UPDATE credential SET value = ?1 WHERE id = 'k1'",
+            rusqlite::params![r#"{"type":"key","key":"key-two"}"#],
+        )
+        .unwrap();
+        assert!(
+            !changed(&st),
+            "kill-switched credential changes must not trigger a reload"
+        );
+
+        {
+            let mut w = st.watch.write();
+            w.opencode_auth_enabled = true;
+        }
+        observe(&st);
+        drop(conn);
+        std::fs::write(&db, b"this is not a sqlite database").unwrap();
+        assert!(
+            !changed(&st),
+            "an unreadable credential DB must leave watch state unchanged"
+        );
     }
 }

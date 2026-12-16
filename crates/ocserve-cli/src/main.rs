@@ -723,9 +723,17 @@ async fn serve(
         let home = std::env::var("HOME").unwrap_or_default();
         let mut watch = state.watch.write();
         watch.paths = crate::runtime::watch_paths(&data_dir);
-        watch.opencode_auth_db = Some(crate::runtime::opencode_auth_db_path(std::path::Path::new(
-            &home,
-        )));
+        // Kill switch resolved once here (shared store parser): disabled
+        // means no credential fingerprint polling at all. Either way the
+        // shared DB stays out of generic `paths` (never content-hashed).
+        watch.opencode_auth_enabled = ocserve_store::foreign_credentials_enabled(
+            std::env::var("OCSERVE_OPENCODE_CREDENTIALS").ok(),
+        );
+        if watch.opencode_auth_enabled {
+            watch.opencode_auth_db = Some(crate::runtime::opencode_auth_db_path(
+                std::path::Path::new(&home),
+            ));
+        }
     }
     ocserve_http::watch::observe(&state);
     // boot: hand the initial load pipeline's freed pages back (Tier-0 lab:
