@@ -454,7 +454,7 @@ pub const CONTRACT: &[Var] = &[
         "Config, sync and platform",
         "OCSERVE_OPENCODE_CREDENTIALS",
         "on",
-        "0 disables",
+        "0/false/off/no disable",
         "Read active API keys from OpenCode 2.x\'s shared credential database (lowest-precedence auth source).",
     ),
     op(
