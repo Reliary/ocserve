@@ -3493,6 +3493,29 @@ pub fn credential_list(db: &std::path::Path) -> anyhow::Result<Vec<Credential>> 
         .map_err(Into::into)
 }
 
+/// #63: absent foreign DB is a normal Absent outcome, distinct from an
+/// unreadable one; a corrupt file is Unreadable (never a silent empty).
+#[cfg(test)]
+mod foreign_credential_read_tests {
+    use super::*;
+
+    #[test]
+    fn absent_is_absent_and_corrupt_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.db");
+        assert!(matches!(
+            opencode_credential_keys(&missing),
+            ForeignCredentialRead::Absent
+        ));
+        let corrupt = dir.path().join("corrupt.db");
+        std::fs::write(&corrupt, b"this is not a sqlite database").unwrap();
+        assert!(matches!(
+            opencode_credential_keys(&corrupt),
+            ForeignCredentialRead::Unreadable(_)
+        ));
+    }
+}
+
 /// Active API keys from OpenCode 2.x's shared credential database. This is a
 /// read-only compatibility source: use the shared reader (no schema writes or
 /// PRAGMA changes to the foreign database), project only named columns, and

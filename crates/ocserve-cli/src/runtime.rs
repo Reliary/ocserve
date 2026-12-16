@@ -3375,6 +3375,84 @@ mod provider_key_tests {
         );
     }
 
+    /// #63 precedence: config/auth keys and ocserve's own credential table
+    /// all outrank the foreign OpenCode DB; the foreign key only fills a
+    /// provider that has no key from any higher source, and never leaks
+    /// into served provider payloads.
+    #[test]
+    fn foreign_credentials_are_lowest_precedence_and_never_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ocserve_store::writer::db_path(dir.path());
+        let w = ocserve_store::Writer::spawn(db.clone()).unwrap();
+        // Own-table key for "ownprov".
+        ocserve_store::credential_create(
+            &w,
+            "cred_own",
+            Some("ownprov"),
+            "default",
+            &json!({"type": "key", "key": "own-table-key"}).to_string(),
+            true,
+            1,
+        )
+        .unwrap();
+        let cfg = json!({
+            "provider": {
+                "cfgprov": {"options": {"baseURL": "http://127.0.0.1:4999/v1", "apiKey": "config-key"}},
+                "authprov": {"options": {"baseURL": "http://127.0.0.1:4999/v1"}},
+                "ownprov": {"options": {"baseURL": "http://127.0.0.1:4999/v1"}},
+                "foreignprov": {"options": {"baseURL": "http://127.0.0.1:4999/v1"}}
+            }
+        });
+        let auth = json!({"authprov": {"key": "auth-json-key"}});
+        let foreign: std::collections::BTreeMap<String, String> = [
+            ("cfgprov".into(), "foreign-key".into()),
+            ("authprov".into(), "foreign-key".into()),
+            ("ownprov".into(), "foreign-key".into()),
+            ("foreignprov".into(), "foreign-only-key".into()),
+        ]
+        .into_iter()
+        .collect();
+        let rt = Runtime::from_parts_with_opencode_credentials(
+            dir.path(),
+            cfg,
+            auth,
+            json!({}),
+            foreign,
+        )
+        .unwrap();
+        let reg = rt.llm_registry().unwrap();
+        let key = |pid: &str| reg.endpoints.get(pid).map(|(_, k)| k.as_str());
+        assert_eq!(key("cfgprov"), Some("config-key"), "config apiKey wins");
+        assert_eq!(key("authprov"), Some("auth-json-key"), "auth.json wins");
+        assert_eq!(key("ownprov"), Some("own-table-key"), "own table wins");
+        assert_eq!(
+            key("foreignprov"),
+            Some("foreign-only-key"),
+            "foreign fills when nothing else has a key"
+        );
+        let served = serde_json::to_string(&rt.provider).unwrap();
+        assert!(
+            !served.contains("foreign-only-key") && !served.contains("foreign-key"),
+            "foreign keys must not leak into provider payloads"
+        );
+    }
+
+    /// #63 kill switch: OCSERVE_OPENCODE_CREDENTIALS=0 disables the foreign
+    /// read entirely (pure helper so parallel tests cannot race on env).
+    #[test]
+    fn foreign_credentials_kill_switch_parses() {
+        assert!(!foreign_credentials_enabled(
+            Some("0").map(ToOwned::to_owned)
+        ));
+        assert!(!foreign_credentials_enabled(
+            Some("false").map(ToOwned::to_owned)
+        ));
+        assert!(foreign_credentials_enabled(
+            Some("1").map(ToOwned::to_owned)
+        ));
+        assert!(foreign_credentials_enabled(None));
+    }
+
     /// OAuth-typed credentials are not bearer keys and must be skipped.
     #[test]
     fn oauth_credential_is_not_treated_as_a_key() {
