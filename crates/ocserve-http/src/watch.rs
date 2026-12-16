@@ -112,7 +112,17 @@ pub struct WatchState {
 /// violate the watcher memory and I/O bounds.
 fn opencode_credential_fingerprint(path: &std::path::Path) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let keys = ocserve_store::opencode_credential_keys(path).ok()?;
+    if matches!(
+        std::env::var("OCSERVE_OPENCODE_CREDENTIALS").as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    ) {
+        return None;
+    }
+    let keys = match ocserve_store::opencode_credential_keys(path) {
+        ocserve_store::ForeignCredentialRead::Keys(k) => k,
+        ocserve_store::ForeignCredentialRead::Absent => Default::default(),
+        ocserve_store::ForeignCredentialRead::Unreadable(_) => return None,
+    };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (integration, key) in keys {
         integration.hash(&mut hasher);

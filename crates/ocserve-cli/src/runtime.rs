@@ -616,16 +616,58 @@ pub fn opencode_auth_db_path_for(home: &Path, xdg_data_home: Option<&Path>) -> s
     ocserve_store::platform::opencode_data_dir_for(home, xdg_data_home).join("opencode.db")
 }
 
+/// Kill switch for the foreign credential read (`OCSERVE_OPENCODE_CREDENTIALS=0`
+/// disables it, mirroring `OCSERVE_LEGACY_SYNC`). Pure over the raw env value
+/// so tests cannot race on process env.
+fn foreign_credentials_enabled(raw: Option<String>) -> bool {
+    !matches!(
+        raw.as_deref().map(str::trim),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 fn read_opencode_credentials(db: &Path) -> BTreeMap<String, String> {
+    if !foreign_credentials_enabled(std::env::var("OCSERVE_OPENCODE_CREDENTIALS").ok()) {
+        return BTreeMap::new();
+    }
     match ocserve_store::opencode_credential_keys(db) {
-        Ok(keys) => keys,
-        Err(e) => {
-            tracing::warn!(
-                "OpenCode credential database unreadable; active keys unavailable: {e:#}"
+        ocserve_store::ForeignCredentialRead::Absent => {
+            ocserve_metrics::labeled_counter(
+                "ocserve_foreign_auth_read_total",
+                "result=\"absent\"",
+                1,
             );
             BTreeMap::new()
         }
+        ocserve_store::ForeignCredentialRead::Unreadable(e) => {
+            ocserve_metrics::labeled_counter(
+                "ocserve_foreign_auth_read_total",
+                "result=\"unreadable\"",
+                1,
+            );
+            tracing::warn!("OpenCode credential database unreadable; active keys unavailable: {e}");
+            BTreeMap::new()
+        }
+        ocserve_store::ForeignCredentialRead::Keys(keys) => {
+            ocserve_metrics::labeled_counter("ocserve_foreign_auth_read_total", "result=\"ok\"", 1);
+            keys
+        }
     }
+}
+
+/// The auth-related watch inputs (legacy auth.json, own overlay, foreign
+/// credential DB), pure over explicit paths so tests can pin XDG precedence
+/// without touching process env.
+fn auth_watch_paths(
+    home: &Path,
+    xdg_data_home: Option<&Path>,
+    data_dir: &Path,
+) -> Vec<std::path::PathBuf> {
+    vec![
+        ocserve_store::platform::opencode_data_dir_for(home, xdg_data_home).join("auth.json"),
+        data_dir.join("auth-overlay.json"),
+        opencode_auth_db_path_for(home, xdg_data_home),
+    ]
 }
 
 fn configured_provider_map(cfg: &Value) -> Option<&serde_json::Map<String, Value>> {
@@ -674,14 +716,11 @@ fn watch_paths_with(
     }
     paths.extend([
         h.join(".config/ocserve/config.json"),
-        ocserve_store::platform::opencode_data_dir_for(h, xdg_data_home.as_deref())
-            .join("auth.json"),
-        opencode_auth_db_path(h),
-        data_dir.join("auth-overlay.json"),
         // K-MODELS: the catalog ocserve READS (source-aware + fixture flag)
         crate::models_dev::read_path(),
         h.join(".local/state/opencode/model.json"),
     ]);
+    paths.extend(auth_watch_paths(h, xdg_data_home.as_deref(), data_dir));
     if let Some(p) = opencode_config {
         paths.push(p);
     }
@@ -1182,7 +1221,6 @@ impl Runtime {
     /// 470→665→749MB then the cap killed dispose) — the reloader moves the
     /// fields instead of duplicating the whole payload set every call.
     pub fn into_payloads(self) -> ocserve_http::Payloads {
-        let active_credential_providers = self.opencode_credentials.keys().cloned().collect();
         // Publish `config.shell` for the bash tool. This is the single choke
         // point every payload build passes through (boot, file reload, plugin
         // `config` hook derive), so a hot-edited shell is visible to the very
@@ -1208,7 +1246,6 @@ impl Runtime {
             command: self.command,
             config_providers: self.config_providers,
             provider: self.provider,
-            active_credential_providers,
             console: self.console,
             capabilities: self.capabilities,
             compaction,
@@ -2055,19 +2092,6 @@ impl Runtime {
             endpoints.insert("opencode".into(), pair);
         }
 
-        // OpenCode 2.x writes current credentials to its shared SQLite DB.
-        // They supersede stale migrated auth.json entries for requests, but
-        // remain runtime-only and are never projected into provider payloads.
-        for (pid, key) in &self.opencode_credentials {
-            if let Some(slot) = endpoints.get_mut(pid) {
-                slot.1 = key.clone();
-                continue;
-            }
-            if let Some(base) = ocserve_http::prompt_endpoint_base_url(pid, &cfg, cache) {
-                endpoints.insert(pid.clone(), (base, key.clone()));
-            }
-        }
-
         // Third auth source (issue #28, 2.x): active `credential`-table keys in
         // OUR database, layered over auth.json/auth-overlay. opencode 2.x does
         // not write auth.json, so config-declared providers otherwise had no
@@ -2086,6 +2110,26 @@ impl Runtime {
             // picker showed its models (PR #62 review; pre-existing on main).
             if let Some(base) = ocserve_http::prompt_endpoint_base_url(&pid, &cfg, cache) {
                 endpoints.insert(pid, (base, key));
+            }
+        }
+
+        // Lowest precedence (issue #63): foreign OpenCode DB keys only fill
+        // a provider that has no key from config, auth.json, or our own
+        // credential table (all applied above), and only where an endpoint
+        // already exists or resolves through the shared resolver. Keys are
+        // runtime-only and never projected into provider payloads.
+        for (pid, key) in &self.opencode_credentials {
+            match endpoints.get_mut(pid) {
+                Some(slot) => {
+                    if slot.1.is_empty() {
+                        slot.1 = key.clone();
+                    }
+                }
+                None => {
+                    if let Some(base) = ocserve_http::prompt_endpoint_base_url(pid, &cfg, cache) {
+                        endpoints.insert(pid.clone(), (base, key.clone()));
+                    }
+                }
             }
         }
 
@@ -2671,8 +2715,15 @@ mod tests {
                 .map(String::as_str),
             Some("xdg-db-key")
         );
-        let paths = watch_paths_for(home.path(), Some(xdg.path()), data_dir.path());
-        assert_eq!(paths[2], opencode_dir.join("auth.json"));
+        let paths = auth_watch_paths(home.path(), Some(xdg.path()), data_dir.path());
+        assert!(
+            paths.contains(&opencode_dir.join("auth.json")),
+            "XDG auth.json must be watched: {paths:?}"
+        );
+        assert!(
+            paths.contains(&db),
+            "foreign credential DB must be watched: {paths:?}"
+        );
         assert!(
             paths
                 .iter()
@@ -3211,7 +3262,10 @@ mod provider_key_tests {
         .unwrap();
         drop(conn);
 
-        let keys = ocserve_store::opencode_credential_keys(&db).unwrap();
+        let keys = match ocserve_store::opencode_credential_keys(&db) {
+            ocserve_store::ForeignCredentialRead::Keys(k) => k,
+            other => panic!("expected Keys, got {other:?}"),
+        };
         assert_eq!(
             keys.get("opencode-go").map(String::as_str),
             Some("current-active-key")
@@ -3286,9 +3340,13 @@ mod provider_key_tests {
         )
         .unwrap();
         drop(conn);
-        let credentials = ocserve_store::opencode_credential_keys(&db).unwrap();
+        let credentials = match ocserve_store::opencode_credential_keys(&db) {
+            ocserve_store::ForeignCredentialRead::Keys(k) => k,
+            other => panic!("expected Keys, got {other:?}"),
+        };
         let cache = json!({
             "opencode-go": {
+                "api": "https://opencode.ai/inference/go/openai/v1",
                 "npm": "@ai-sdk/openai-compatible",
                 "models": {"deepseek-v4.1-flash": {"name": "DeepSeek V4.1 Flash"}}
             }
@@ -3310,9 +3368,9 @@ mod provider_key_tests {
             registry.endpoints.get("opencode-go"),
             Some(&(
                 "https://opencode.ai/inference/go/openai/v1".to_string(),
-                "current-active-key".to_string(),
+                "expired-legacy-key".to_string(),
             )),
-            "active OpenCode SQLite credentials supersede stale auth.json"
+            "per #63 precedence auth.json wins over the foreign DB; the foreign key still connects the picker below"
         );
 
         let payloads = rt.into_payloads();
@@ -3403,7 +3461,14 @@ mod provider_key_tests {
                 "foreignprov": {"options": {"baseURL": "http://127.0.0.1:4999/v1"}}
             }
         });
-        let auth = json!({"authprov": {"key": "auth-json-key"}});
+        // llm_registry re-reads auth from disk (legacy + overlay), so the
+        // auth.json-tier key arrives via the data-dir overlay.
+        std::fs::write(
+            dir.path().join("auth-overlay.json"),
+            r#"{"authprov": {"key": "auth-json-key"}}"#,
+        )
+        .unwrap();
+        let auth = json!({});
         let foreign: std::collections::BTreeMap<String, String> = [
             ("cfgprov".into(), "foreign-key".into()),
             ("authprov".into(), "foreign-key".into()),
@@ -3623,6 +3688,7 @@ mod registry_catalog_tests {
         .unwrap();
         let rt = Runtime {
             data_dir: dir.path().to_path_buf(),
+            opencode_credentials: std::collections::BTreeMap::new(),
             config: json!({}), // no provider entry
             catalog: json!({                      // catalog carries the endpoint
                 "mistral": {"api": "https://api.mistral.ai/v1",
