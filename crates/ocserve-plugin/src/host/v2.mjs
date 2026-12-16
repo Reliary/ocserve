@@ -269,7 +269,14 @@ export function makeV2Context({
     // event with `TypeError: cb is not a function` (a respawn-loop log flood).
     // Fail at setup with the named divergence instead (D-V2-EVENT-SUBSCRIBE).
     event: {
-      subscribe: async (cb) => {
+      // Deliberately NOT async: validation must throw synchronously. Real
+      // plugins iterate the result with for-await without awaiting it first;
+      // an async rejection is then never awaited (the iterator check fails
+      // first), escapes as an unhandled rejection, and kills the host
+      // process under Bun/Node — trading the per-event spam for a respawn
+      // loop (observed live). A synchronous throw lands in the plugin's own
+      // catch; valid callbacks still return the registration (await-safe).
+      subscribe: (cb) => {
         if (typeof cb !== "function") {
           const shape = cb === null ? "null" : Array.isArray(cb) ? "array" : typeof cb;
           throw new Error(
