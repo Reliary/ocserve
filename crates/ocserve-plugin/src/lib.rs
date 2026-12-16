@@ -2847,6 +2847,57 @@ mod v2_event_subscribe_tests {
         Ok(())
     }
 
+    /// The real orca-opencode-status pattern: the plugin iterates the
+    /// subscribe() result with for-await inside its own async consume loop
+    /// and catches failures itself. Validation must therefore throw
+    /// SYNCHRONOUSLY: an async rejection is never awaited by for-await
+    /// (the iterator check fails first), escapes as an unhandled rejection,
+    /// and kills the host process — a respawn loop replacing the spam.
+    #[tokio::test]
+    async fn v2_event_subscribe_for_await_pattern_fails_named_and_host_survives()
+    -> anyhow::Result<()> {
+        runtime_or_panic();
+        let dir = tempfile::tempdir()?;
+        let entry = dir.path().join("forawait_sub.mjs");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "forawait",
+  setup: async (ctx) => {
+    const state = { err: null, seen: [] };
+    const controller = new AbortController();
+    const consume = async () => {
+      for await (const input of ctx.event.subscribe({ signal: controller.signal })) {
+        state.seen.push(input.type);
+      }
+    };
+    consume().catch((e) => { state.err = String((e && e.message) || e); });
+    await ctx.rpc.register({ id: "probe" }, {
+      state: async () => state,
+    });
+  },
+};"#,
+        )?;
+        let host = materialize_host(&dir.path().join("host"))?;
+        let mut sc = Sidecar::spawn(&host, "http://127.0.0.1:9", "/work").await?;
+        let input = json!({"directory": "/work", "serverUrl": "http://127.0.0.1:9"});
+        // Load must succeed: the plugin handles its own subscription failure.
+        sc.load("forawait", &entry, &input, &Value::Null).await?;
+        // Give the consume loop a turn to hit the rejection.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let r = sc.rpc_call("probe", "state", json!({})).await?;
+        let err = r["output"]["err"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("D-V2-EVENT-SUBSCRIBE"),
+            "for-await plugin must see the named divergence: {r}"
+        );
+        // Host survived: a further RPC round-trip still works (no respawn).
+        let r2 = sc.rpc_call("probe", "state", json!({})).await?;
+        assert_eq!(r2["output"]["err"], r["output"]["err"]);
+        sc.shutdown().await;
+        Ok(())
+    }
+
     /// Control: a genuine function subscriber still receives bus events, so
     /// the fix cannot be a blanket refusal of `event.subscribe`.
     #[tokio::test]
