@@ -3514,6 +3514,116 @@ mod foreign_credential_read_tests {
             ForeignCredentialRead::Unreadable(_)
         ));
     }
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_parent_is_unreadable_not_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("locked");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("opencode.db"), b"x").unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let read = opencode_credential_keys(&sub.join("opencode.db"));
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(read, ForeignCredentialRead::Unreadable(_)),
+            "permission-denied parent must be Unreadable, not Absent: {read:?}"
+        );
+    }
+
+    #[test]
+    fn bounds_and_duplicate_rows_project_only_valid_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = pragma::create_new(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                value TEXT NOT NULL,
+                active INTEGER,
+                time_updated INTEGER
+            );",
+        )
+        .unwrap();
+        let ins = "INSERT INTO credential (id, integration_id, value, active, time_updated) VALUES (?1, ?2, ?3, 1, ?4)";
+        // 300 active OAuth rows must not consume the 256-row key budget:
+        // the type filter runs in SQL, before LIMIT.
+        for i in 0..300 {
+            conn.execute(
+                ins,
+                rusqlite::params![
+                    format!("oauth-{i}"),
+                    format!("oauth-{i}"),
+                    r#"{"type":"oauth","access":"x"}"#,
+                    20_000 - i
+                ],
+            )
+            .unwrap();
+        }
+        let long_key = "k".repeat(8_200);
+        let long_value = format!(r#"{{"type":"key","key":"{}"}}"#, "v".repeat(17_000));
+        let long_integration = "i".repeat(129);
+        for (id, integration, value, t) in [
+            (
+                "good",
+                "good",
+                r#"{"type":"key","key":"good-key"}"#.to_string(),
+                10_000,
+            ),
+            ("bigval", "bigval", long_value, 9_999),
+            (
+                "longint",
+                long_integration.as_str(),
+                r#"{"type":"key","key":"nope"}"#.to_string(),
+                9_998,
+            ),
+            ("badjson", "badjson", "not json".to_string(), 9_997),
+            (
+                "longkey",
+                "longkey",
+                format!(r#"{{"type":"key","key":"{long_key}"}}"#),
+                9_996,
+            ),
+            (
+                "dup-old",
+                "dup",
+                r#"{"type":"key","key":"old-key"}"#.to_string(),
+                1,
+            ),
+            (
+                "dup-new",
+                "dup",
+                r#"{"type":"key","key":"new-key"}"#.to_string(),
+                9_995,
+            ),
+        ] {
+            conn.execute(ins, rusqlite::params![id, integration, value, t])
+                .unwrap();
+        }
+        drop(conn);
+        let expected: std::collections::BTreeMap<String, String> = [
+            ("dup".to_string(), "new-key".to_string()),
+            ("good".to_string(), "good-key".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            opencode_credential_keys(&db),
+            ForeignCredentialRead::Keys(expected)
+        );
+    }
+}
+
+/// Kill switch for the foreign credential read (`OCSERVE_OPENCODE_CREDENTIALS=0`
+/// disables it, mirroring `OCSERVE_LEGACY_SYNC`). Pure over the raw env value
+/// so callers/tests cannot race on process env. Shared by the runtime reader
+/// and the config watcher so both interpret the value identically.
+pub fn foreign_credentials_enabled(raw: Option<String>) -> bool {
+    !matches!(
+        raw.as_deref().map(str::trim),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 /// Outcome of reading OpenCode 2.x's shared credential database.
@@ -3539,13 +3649,19 @@ pub enum ForeignCredentialRead {
 /// applies ocserve's own profile or shared-reader cache to another product's
 /// live database.
 fn open_foreign_ro(db: &std::path::Path) -> rusqlite::Result<rusqlite::Connection> {
-    let path = db.to_string_lossy().replace('?', "%3f").replace('#', "%23");
+    // Percent-encode `%` first so a literal `%` in a filename is not decoded
+    // by SQLite's URI parser into a different path.
+    let path = db
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
     let conn = rusqlite::Connection::open_with_flags(
         format!("file:{path}?mode=ro"),
         rusqlite::OpenFlags::SQLITE_OPEN_URI | rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     conn.busy_timeout(std::time::Duration::from_millis(500))?;
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     Ok(conn)
 }
 
@@ -3560,24 +3676,35 @@ fn short_err(e: &str) -> String {
 pub fn opencode_credential_keys(db: &std::path::Path) -> ForeignCredentialRead {
     const ROW_LIMIT: i64 = 256;
     const VALUE_LIMIT: i64 = 16_384;
-    if !db.exists() {
-        return ForeignCredentialRead::Absent;
+    // Absent is classified by metadata error kind, never `Path::exists()`:
+    // exists() is also false for permission-denied parents, which must read
+    // as the loud Unreadable outcome, not the silent Absent one.
+    match std::fs::metadata(db) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ForeignCredentialRead::Absent;
+        }
+        Err(e) => {
+            return ForeignCredentialRead::Unreadable(short_err(&format!(
+                "stat foreign credential database: {e}"
+            )));
+        }
     }
     let conn = match open_foreign_ro(db) {
         Ok(c) => c,
         Err(e) => {
-            return if !db.exists() {
-                ForeignCredentialRead::Absent
-            } else {
-                ForeignCredentialRead::Unreadable(short_err(&e.to_string()))
+            return match std::fs::metadata(db) {
+                Err(m) if m.kind() == std::io::ErrorKind::NotFound => ForeignCredentialRead::Absent,
+                _ => ForeignCredentialRead::Unreadable(short_err(&e.to_string())),
             };
         }
     };
     let read = (|| -> rusqlite::Result<std::collections::BTreeMap<String, String>> {
         let mut stmt = conn.prepare(
             "SELECT integration_id, value FROM credential \
-             WHERE active = 1 AND integration_id IS NOT NULL \
-               AND length(integration_id) <= 128 AND length(value) <= 16384 \
+             WHERE active = 1 AND integration_id IS NOT NULL AND integration_id <> '' \
+               AND octet_length(integration_id) <= 128 AND octet_length(value) <= 16384 \
+               AND json_valid(value) AND json_extract(value, '$.type') = 'key' \
              ORDER BY time_updated DESC, integration_id ASC LIMIT 256",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
