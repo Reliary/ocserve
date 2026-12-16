@@ -6,6 +6,14 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
 
 ## Unreleased
 
+### Added
+- Active API keys from OpenCode 2.x's shared credential database are read as
+  the lowest-precedence auth source (bounded 256 rows / 16 KiB values,
+  dedicated read-only opener, absent≠unreadable with
+  `ocserve_foreign_auth_read_total`), behind the
+  `OCSERVE_OPENCODE_CREDENTIALS=0` kill switch. Config, `auth.json`, and
+  ocserve's own credential table all win over it; keys never appear in
+  provider payloads. (`D-V2-LEGACY-AUTH` for skipped OAuth entries.)
 ### Fixed
 - The differential-replay gate was position-dependent: it booted the server
   from the checkout, so the checkout's own project config (and any
