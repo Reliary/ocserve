@@ -262,7 +262,7 @@ event types), the two antagonism ledgers (every finding = at least one test).
 |---|---|---|
 | **Component** | pure functions: chunker, zstd frame codec, event-ring bounds, config parsing (deny_unknown_fields), prompt assembly, tool-call stream assembly, canonical JSON hashing | `cargo test` per crate, per PR |
 | **Integration** | handler↔store, store↔blob file system, plugin host↔hook dispatcher, MCP client↔mock server, SSE writer↔hyper body, import↔fixture DB | `cargo test --test *`, per PR |
-| **System** | full binary vs upstream: record/replay differential, byte-golden SSE, TUI attach flows, oc-remote flows | CI with upstream 1.18.31 container, per PR + nightly |
+| **System** | full binary vs upstream: record/replay differential, byte-golden SSE, TUI attach flows, oc-remote flows | hosted CI runs the offline replay corpus per PR; freeze-based pair/pair-v2/capdiff/TUI checks run in the local `scripts/nightly.sh` and stay manual |
 | **Acceptance** | user-driven: daily-driver sessions on real projects for N days, plugin behavior sanity, import fidelity on the real 20 sessions | pre-cutover checklist (PLAN §14 M5) |
 | Smoke | boot self-checks + health + one prompt roundtrip | every build, first thing CI runs |
 
@@ -352,7 +352,7 @@ defect-filed waiver (blocker/major never waivable).
 
 - Local: fixture DB (20-session golden copy), recorded corpora, mock MCP servers, recorded
   provider streams. Real sessions never used as fixtures directly (import creates them).
-- CI: pinned runner class (latency gates need stable hardware), upstream 1.18.31 container,
+- CI: pinned runner class (latency gates need stable hardware), pinned freeze binary (v1 1.19.6 / v2 2.2.5),
   cache warmed before timing runs.
 - Test data hygiene: synthetic credentials only; recorded corpus scanned by the secret scanner
   (existing gitleaks pattern) before committing recordings.

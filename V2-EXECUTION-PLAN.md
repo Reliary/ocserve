@@ -1,5 +1,11 @@
 # Execution plan: pristine + impressive (all decisions locked)
 
+> **Historical plan — pins below may be superseded.** Current pins: v1 `1.19.6`,
+> v2 `2.2.5` (169 ops bound; 123 v2-only operations behind `OCSERVE_V2=1`), schema 21.
+> The narrative, numbers and decisions below record the state when the work was done;
+> current behavior is in `PLAN.md`, `SRE.md`, `docs/ENVIRONMENT.md` and `TRACEABILITY.md`.
+
+
 ## Locked decisions
 
 | # | Decision |

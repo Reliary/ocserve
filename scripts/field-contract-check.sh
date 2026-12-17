@@ -18,10 +18,10 @@
 #
 # VERSION SPLIT (V2-PLAN.md P3, 2026-10-16): the `v2-*` vectors below pin the
 # 1.18.31 nested prompt body (`prompt:{text}`) and are correct ONLY against
-# the 1.18.31 freeze arm. ocserve's decoder targets the 2.0.28 FLAT body, so
+# the pinned v1 freeze arm. ocserve's decoder targets the v2 FLAT body, so
 # the v2 vectors now DIVERGE BY DESIGN on this differential — they are kept
 # (not deleted) as the 1.18.31 arm's self-check, and skipped for the ocserve
-# arm until the P5 differential runs flat vectors against the real 2.0.28
+# arm until the P5 differential runs flat vectors against the real v2
 # binary. See field-probes.md scope note. V2_VECTORS=only runs just them.
 V2_ONLY="${V2_VECTORS:-}"
 #
@@ -206,7 +206,7 @@ vectors = [
 fail = 0
 for name, tmpl, body in vectors:
     # VERSION SPLIT: v2-prompt vectors diverge by design on the ocserve arm
-    # (flat 2.0.28 body vs nested 1.18.31 freeze body). Compare freeze-vs-
+    # (flat v2 body vs nested v1 freeze body). Compare freeze-vs-
     # freeze as the arm's self-check; skip the ocserve comparison (P5 runs
     # flat vectors against the real 2.0.28 binary).
     if name.startswith("v2-") and tmpl == V2P:

@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to ocserve. The wire contract targets the frozen opencode
-1.19.6 release and the v2 surface the 2.2.5 client; anything that differs is a
+1.19.6 release and the v2 surface used by the 2.2.5 client; anything that differs is a
 named `D-*` row in the ledger at `PLAN.md` section 18.
 
 ## Unreleased
@@ -59,6 +59,59 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   swallowed the cargo verb, so the flag had never worked. It now takes exactly
   one path (repeat the flag for more).
 
+- `GET /api/fs/read/*path` now reads from the directory the request names
+  (`location[directory]`, `directory`, or `x-opencode-directory`) instead of the
+  server's working directory. Path-escape protection is unchanged, and the
+  requested directory must exist and lie beneath the server working directory
+  or home (otherwise 400); `OCSERVE_WORKING_DIR` replaces home as the extra root.
+  Reads are capped at 64 MiB. A client that
+  reads a project file through a server started elsewhere, such as the remote
+  task dispatcher's `.opencode-dispatch.json` lookup, previously got a 404. The
+  other `/api/fs/*` routes are still unscoped (issue #67).
+- The kids/ memory budget follows the service's own limit instead of a fixed
+  700 MiB: unset `OCSERVE_KIDS_MEMORY_MAX_MB` gives the unit's `MemoryMax` less
+  main's 256M `memory.low` and a 64M headroom (1/2 host memory when uncapped),
+  and the tools leaf takes what the small classes leave. Raising the unit's
+  `MemoryMax` now raises the budget. On the shipped 1024M unit the kids budget
+  is 704M (`memory.high` 616M), so `kids.max + main.low + headroom` equals the
+  unit cap and the boot-log budget warning stays quiet. Tools stays at its
+  448M/640M floor, which overcommits the kids budget; that predates this change
+  (see `leaf_policy_for`). Set `OCSERVE_KIDS_MEMORY_MAX_MB=700` to pin the old
+  budget.
+- A git worktree command that is killed (SIGKILL from the cgroup OOM killer)
+  reports the signal and git's stderr. Before, it returned an empty error.
+- The snapshot integration harness waited on the wrong signal. It polled the
+  worktree file, then called `POST /session/{id}/revert`; that route takes the
+  same per-session prompt lock the turn holds, so a turn still finishing got
+  `409` (the correct `mapBusy` behaviour) and the nightly reported three
+  failures on a healthy server. The driver now waits for `/session/status` to
+  report the session idle.
+- The provider-boundary harness now names the cause of a boot failure. A stale
+  process holding its fixed port made the vendored freeze exit with only
+  `ServeError`, which surfaced as "freeze never became healthy"; a preflight
+  names the holding pid and command, and a failed arm reports its exit code.
+- On macOS the process RSS gauges (`ocserve_rss_bytes`, peak, per-prompt
+  deltas) now report the current process through Mach `task_info`; they were
+  absent because the read was `/proc`-only. RSS reads go through one seam,
+  `ocserve_store::platform::rss_of_pid`. The cgroup partition unit tests no
+  longer need `/proc` and the SIGTERM drain test no longer asserts on `/proc`,
+  so both run on macOS. Reading another process's RSS on macOS still returns
+  nothing (it needs task-port privileges).
+- The plugin runtime is resolved to an absolute path and a non-function
+  `event.subscribe` argument is rejected synchronously instead of failing
+  later at dispatch (`K-PLUGIN-RUNTIME`, `K-V2-EVENT-SUBSCRIBE`).
+- The grouped dependency refresh: rolldown 1.5 (the normalizer disables
+  minification, fixing a plugin bundle that tripped oxc's minifier loop and
+  loaded with no hooks), rusqlite 0.44 / SQLite 3.54, boring 5.7, windows-sys
+  0.101 plus the `Win32_System_IO` feature, and the action pins (CodeQL
+  4.39.5 as one unit, action-gh-release 3.0.5). The binary size ceiling was
+  re-baselined to 74 MB from the measured 72,264,440 bytes.
+- The snapshot integration harness now waits for `/session/status` to report the
+  session idle before calling `revert` (the turn holds the prompt lock, so the
+  old poll-and-revert race got the correct `409 mapBusy`), and the
+  provider-boundary harness names a boot failure's holding pid and exit code
+  instead of only "freeze never became healthy".
+
 ### Changed
 - The v1 wire contract now tracks freeze **1.19.6**. The contract is
   structurally unchanged (162 paths, 188 operations, 472 schemas, identical
@@ -72,6 +125,17 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   prompt); the provider capture baked the build host's temp directory into the
   vendored bash description; the `/global/health` byte-golden was hand-recorded
   and still named the previous version; and the pinned v1 web-UI pack was stale.
+
+### Credits
+- The plugin-runtime absolute resolution and synchronous `event.subscribe`
+  argument check (PR #100), the config/profile fixes, the gateway timeout
+  admission (PR #105), the directory-scoped `fs/read` fix (PR #102), the
+  worktree branch creation and stderr reporting (PR #103), and the
+  Linux-only cgroup wrapper (PR #104) are [@jrzmurray](https://github.com/jrzmurray)'s,
+  merged after review.
+- The foreign credential-database reader (PR #107) is
+  [@jrzmurray](https://github.com/jrzmurray)'s; review added the blocking-pool
+  seam and the hermetic test wiring.
 
 ## 0.7.6 - 2026-11-27
 
@@ -92,37 +156,6 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   `D-V2-IMAGE-GEN`, `D-V2-FLAG-TOOLS`).
 
 ### Fixed
-- `GET /api/fs/read/*path` now reads from the directory the request names
-  (`location[directory]`, `directory`, or `x-opencode-directory`) instead of the
-  server's working directory. Path-escape protection is unchanged, and the
-  requested directory must exist and lie beneath the server working directory
-  or home (otherwise 400); `OCSERVE_WORKING_DIR` replaces home as the extra root.
-  Reads are capped at 64 MiB. A client that
-  reads a project file through a server started elsewhere, such as the remote
-  task dispatcher's `.opencode-dispatch.json` lookup, previously got a 404. The
-  other `/api/fs/*` routes are still unscoped (issue #67).
-- `POST`, `DELETE` and `GET /api/worktree` now act on the project the request
-  names instead of the server's working directory. Previously a server started
-  outside a git repository answered `WorktreeNotGitError` for every project,
-  and one started inside a repository cut worktrees of that repository. The
-  directory comes from `location[directory]`, `directory`, an absolute-path
-  `projectID`, or the percent-decoded `x-opencode-directory` header, in that
-  order; relative values are ignored. Git is also invoked with `--` before
-  the worktree path, and a branch starting with `-` is refused, so request
-  values cannot be parsed as git options. Closes `D-WORKTREE-PROJECT-SCOPE`.
-- A v2 turn now closes the way upstream does, so a loop-guard ask or a dead
-  process cannot leave a session looking busy. `session.execution.*` frames
-  carry `sessionID` inside `data` (v2 clients filter on it and dropped the
-  events, falling back to their 5 s poll); `execution.failed` uses the flat
-  `{type,message}` error shape; a declined permission or loop-guard ask
-  (including the post-exec spiral detector) stops the turn with the executed
-  results intact and `finish:"stop"` instead of failing the execution; the
-  300 s permission auto-reject is gone (upstream waits unbounded);
-  `/api/session/active` reports live drains only, and claims orphaned by a
-  dead process are closed at boot with a terminal event and released
-  (`D-V2-BOOT-CLOSE`).
-
-
 - `GET /api/shell/{id}` (and the spawn response) reports the exit status as
   `exit`, the field the upstream `Shell.Info` schema defines, and leaves it out
   while the shell runs. It was emitted as `exitCode`, so a client that judges
@@ -184,18 +217,6 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   running `create_dir_all` on the raw string first (`K-CONTAINMENT`).
   Absolute targets outside the base, or containing `..`, are now refused as
   an escape before anything is created.
-- The kids/ memory budget follows the service's own limit instead of a fixed
-  700 MiB: unset `OCSERVE_KIDS_MEMORY_MAX_MB` gives the unit's `MemoryMax` less
-  main's 256M `memory.low` and a 64M headroom (1/2 host memory when uncapped),
-  and the tools leaf takes what the small classes leave. Raising the unit's
-  `MemoryMax` now raises the budget. On the shipped 1024M unit the kids budget
-  is 704M (`memory.high` 616M), so `kids.max + main.low + headroom` equals the
-  unit cap and the boot-log budget warning stays quiet. Tools stays at its
-  448M/640M floor, which overcommits the kids budget; that predates this change
-  (see `leaf_policy_for`). Set `OCSERVE_KIDS_MEMORY_MAX_MB=700` to pin the old
-  budget.
-- A git worktree command that is killed (SIGKILL from the cgroup OOM killer)
-  reports the signal and git's stderr. Before, it returned an empty error.
 - A v2 turn now closes the way upstream does, so a loop-guard ask or a dead
   process cannot leave a session looking busy. `session.execution.*` frames
   carry `sessionID` inside `data` (v2 clients filter on it and dropped the
@@ -275,17 +296,6 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   ocserve serving stale reads until restart. A long-lived reader now polls
   `PRAGMA data_version` and advances the epoch on an external commit
   (`ocserve_external_commit_total`).
-- The snapshot integration harness waited on the wrong signal. It polled the
-  worktree file, then called `POST /session/{id}/revert`; that route takes the
-  same per-session prompt lock the turn holds, so a turn still finishing got
-  `409` (the correct `mapBusy` behaviour) and the nightly reported three
-  failures on a healthy server. The driver now waits for `/session/status` to
-  report the session idle.
-- The provider-boundary harness now names the cause of a boot failure. A stale
-  process holding its fixed port made the vendored freeze exit with only
-  `ServeError`, which surfaced as "freeze never became healthy"; a preflight
-  names the holding pid and command, and a failed arm reports its exit code.
-
 
 ### Dependencies
 - Bumped `boring`/`boring-sys` 5.5.1 -> 5.6.0 (the zen free-tier TLS lane),
@@ -293,13 +303,6 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   GitHub Actions (CodeQL 4.39.4 as one unit, scorecard 2.6.0,
   dependency-review 5.0.1). `url` 2.5.9 carries RUSTSEC-2026-0592.
 
-- On macOS the process RSS gauges (`ocserve_rss_bytes`, peak, per-prompt
-  deltas) now report the current process through Mach `task_info`; they were
-  absent because the read was `/proc`-only. RSS reads go through one seam,
-  `ocserve_store::platform::rss_of_pid`. The cgroup partition unit tests no
-  longer need `/proc` and the SIGTERM drain test no longer asserts on `/proc`,
-  so both run on macOS. Reading another process's RSS on macOS still returns
-  nothing (it needs task-port privileges).
 
 ### Credits
 - The v2 turn-lifecycle fixes are [@glanzel](https://github.com/glanzel)'s
@@ -409,6 +412,105 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   and pauses the goal with a visible reason if capacity never frees.
   Thanks to @jrzmurray (#42).
 
+## 0.7.2 - 2026-11-12
+
+Paseo v2 launcher compatibility, and the query-parameter class that surfaced
+while verifying it: on four endpoints a client could send a documented
+parameter and silently get unfiltered or unpaginated data. Two of those were
+live in the shipped clients.
+
+### Added
+- `CONTRIBUTORS.md` and a documented credit policy in `CONTRIBUTING.md`:
+  commits keep their author, joint work carries `Co-authored-by`, and the
+  changelog and release notes name the reporter or author by GitHub handle.
+- Issue and pull-request templates that ask for the two things that make a
+  report actionable here: the version, and whether upstream behaves
+  differently.
+
+### Security
+- **`?base=` can no longer reach `git diff` as an option.** The v2 diff route
+  passed the query value straight through as a positional ref, so
+  `base=--output=/path` made the server write an attacker-chosen file and
+  `base=--ext-diff` re-enabled a repository's external diff driver (command
+  execution where one is configured). The value must now look like a ref and is
+  resolved with `git rev-parse --verify --end-of-options`; both `git diff`
+  calls also pass `--end-of-options`.
+
+### Credits
+- Paseo integration gaps reported by [@glanzel](https://github.com/glanzel)
+  (issue #33) with the fix branch in #34. The message-list cursor commit
+  includes the heap diagnosis that made the bug findable.
+- `options.apiKey` being ignored was reported by
+  [@tungmv](https://github.com/tungmv) (issue #28).
+
+### Fixed
+- **A malformed stored message could brick boot.** The v20 `msg.v2_type`
+  generated column called `json_extract` unguarded, and SQLite raises (rather
+  than returning NULL) on invalid JSON, so one bad imported row aborted the
+  index build and made every subsequent start fail. The expression is now
+  guarded with `json_valid` and classifies a malformed row as its role.
+- **The pre-migration snapshot now actually runs.** It lived in
+  `Writer::spawn`, but `serve` migrates in `boot_checks` before the writer
+  exists, so the writer saw an already-current database and skipped the
+  backup — the safety net never fired for the migration it exists for. It is
+  now taken inside `migrate`, which covers boot checks, the writer, the
+  importer and tests.
+- **Every declared query parameter on the message and session lists is read.**
+  The v2 message list accepted `?cursor=` and passed `None` down, so each page
+  returned the same first window with the same `next` cursor; a client walking
+  that chain grew to a 3.4 GB heap. Paging now advances, and the same route's
+  other three parameters work too: `order` (asc/desc, carried inside the
+  cursor), `type` (filtered in SQL before the limit, so a filtered page is
+  still full), and `previous` (emitted alongside `next`, as the reference
+  does). `cursor` with `order` is a 400 `InvalidCursorError`, an unknown
+  anchor id is an empty page, and an invalid `limit`/`order`/`type` is the
+  reference's own `InvalidRequestError` wording.
+- **The v2 session list honours its filters.** `?parentID=null` — the exact
+  call the shipped v2 web UI and TUI make to list root sessions — was treated
+  as the literal string `"null"` and returned ZERO sessions. It now means root
+  sessions. `archived`, `project`, `subpath`, `id` and a real cursor also
+  work; `PATCH /api/session {archived}` sets and clears the archive state.
+- **The v1 `/experimental/session` list pages.** `cursor`, `start`, `roots`
+  and `archived` were accepted and ignored, so older history was unreachable
+  through the offset-style cursor the endpoint advertises. It now applies the
+  reference's `time_updated` window and emits `x-next-cursor`.
+- **A failed plugin sidecar spawn is not retried forever.** A host without a
+  working `bun`/`node` re-materialized the host files and attempted a spawn
+  every config poll (2 s). The failure is now recorded once
+  (`ocserve_plugin_spawn_total{result}`) and discovery is disabled until
+  restart; the discovery pass is also bounded to 10 s so it cannot stall
+  config hot-reload.
+- **Plugin discovery happens off the request path.** `GET /api/plugin` did
+  synchronous directory scans and could spawn the plugin sidecar while a
+  launcher polled it every ~50 ms; discovery now runs on the config poller and
+  the route is a pure read.
+- **Two loader tests were reading the developer's real config.** With the
+  config directory as an env input, they asserted an exact plugin list against
+  whatever happened to be installed on the machine.
+
+### Added
+- **opencode v2 launcher compatibility (Paseo).** The config directory now
+  follows upstream (`OPENCODE_CONFIG_DIR` → `XDG_CONFIG_HOME/opencode` →
+  `~/.config/opencode`), plugin packages under `plugin/`/`plugins/` are
+  auto-discovered at boot and on inventory polls (so a launcher that
+  provisions a bridge after boot is picked up without a restart), and
+  `GET /api/plugin` serves the contract's `Plugin.Info` (`source`, `features`,
+  `state.status`) instead of a private `state:"loaded"` string. v2
+  `ctx.tool.transform` is now real: the editor runs, tools are advertised
+  with their JSON Schema and execute through the sidecar (`D-V2-TOOL-EDITOR`
+  closed).
+
+### Fixed
+- **Launcher-injected plugin config is read.** `OPENCODE_CONFIG` and
+  `OPENCODE_CONFIG_CONTENT` were documented upstream flags but never read, so
+  Paseo's bridge — a `plugin` tuple inside `OPENCODE_CONFIG_CONTENT` —
+  silently produced zero plugins and its `tool`/`shell.env` hooks were
+  missing. Both channels now layer last (content wins for scalars, plugin
+  declarations accumulate), `file://` plugin URLs
+  and plugin directories resolve, and the v2 `plugins: [{package, options}]`
+  form loads with `options ?? {}`. Malformed injected JSON fails boot loudly;
+  the value is never logged (it carries launcher tokens).
+
 ## 0.7.1 - 2026-11-10
 
 ### Added
@@ -516,105 +618,6 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   `r2d2_sqlite`, both declared in `ocserve-store` and imported nowhere;
   removing the two unused declarations let rusqlite 0.41 resolve
   libsqlite3-sys 0.39.1 (SQLite 3.54.1).
-
-## 0.7.2 (2026-11-12)
-
-Paseo v2 launcher compatibility, and the query-parameter class that surfaced
-while verifying it: on four endpoints a client could send a documented
-parameter and silently get unfiltered or unpaginated data. Two of those were
-live in the shipped clients.
-
-### Added
-- `CONTRIBUTORS.md` and a documented credit policy in `CONTRIBUTING.md`:
-  commits keep their author, joint work carries `Co-authored-by`, and the
-  changelog and release notes name the reporter or author by GitHub handle.
-- Issue and pull-request templates that ask for the two things that make a
-  report actionable here: the version, and whether upstream behaves
-  differently.
-
-### Security
-- **`?base=` can no longer reach `git diff` as an option.** The v2 diff route
-  passed the query value straight through as a positional ref, so
-  `base=--output=/path` made the server write an attacker-chosen file and
-  `base=--ext-diff` re-enabled a repository's external diff driver (command
-  execution where one is configured). The value must now look like a ref and is
-  resolved with `git rev-parse --verify --end-of-options`; both `git diff`
-  calls also pass `--end-of-options`.
-
-### Credits
-- Paseo integration gaps reported by [@glanzel](https://github.com/glanzel)
-  (issue #33) with the fix branch in #34. The message-list cursor commit
-  includes the heap diagnosis that made the bug findable.
-- `options.apiKey` being ignored was reported by
-  [@tungmv](https://github.com/tungmv) (issue #28).
-
-### Fixed
-- **A malformed stored message could brick boot.** The v20 `msg.v2_type`
-  generated column called `json_extract` unguarded, and SQLite raises (rather
-  than returning NULL) on invalid JSON, so one bad imported row aborted the
-  index build and made every subsequent start fail. The expression is now
-  guarded with `json_valid` and classifies a malformed row as its role.
-- **The pre-migration snapshot now actually runs.** It lived in
-  `Writer::spawn`, but `serve` migrates in `boot_checks` before the writer
-  exists, so the writer saw an already-current database and skipped the
-  backup — the safety net never fired for the migration it exists for. It is
-  now taken inside `migrate`, which covers boot checks, the writer, the
-  importer and tests.
-- **Every declared query parameter on the message and session lists is read.**
-  The v2 message list accepted `?cursor=` and passed `None` down, so each page
-  returned the same first window with the same `next` cursor; a client walking
-  that chain grew to a 3.4 GB heap. Paging now advances, and the same route's
-  other three parameters work too: `order` (asc/desc, carried inside the
-  cursor), `type` (filtered in SQL before the limit, so a filtered page is
-  still full), and `previous` (emitted alongside `next`, as the reference
-  does). `cursor` with `order` is a 400 `InvalidCursorError`, an unknown
-  anchor id is an empty page, and an invalid `limit`/`order`/`type` is the
-  reference's own `InvalidRequestError` wording.
-- **The v2 session list honours its filters.** `?parentID=null` — the exact
-  call the shipped v2 web UI and TUI make to list root sessions — was treated
-  as the literal string `"null"` and returned ZERO sessions. It now means root
-  sessions. `archived`, `project`, `subpath`, `id` and a real cursor also
-  work; `PATCH /api/session {archived}` sets and clears the archive state.
-- **The v1 `/experimental/session` list pages.** `cursor`, `start`, `roots`
-  and `archived` were accepted and ignored, so older history was unreachable
-  through the offset-style cursor the endpoint advertises. It now applies the
-  reference's `time_updated` window and emits `x-next-cursor`.
-- **A failed plugin sidecar spawn is not retried forever.** A host without a
-  working `bun`/`node` re-materialized the host files and attempted a spawn
-  every config poll (2 s). The failure is now recorded once
-  (`ocserve_plugin_spawn_total{result}`) and discovery is disabled until
-  restart; the discovery pass is also bounded to 10 s so it cannot stall
-  config hot-reload.
-- **Plugin discovery happens off the request path.** `GET /api/plugin` did
-  synchronous directory scans and could spawn the plugin sidecar while a
-  launcher polled it every ~50 ms; discovery now runs on the config poller and
-  the route is a pure read.
-- **Two loader tests were reading the developer's real config.** With the
-  config directory as an env input, they asserted an exact plugin list against
-  whatever happened to be installed on the machine.
-
-### Added
-- **opencode v2 launcher compatibility (Paseo).** The config directory now
-  follows upstream (`OPENCODE_CONFIG_DIR` → `XDG_CONFIG_HOME/opencode` →
-  `~/.config/opencode`), plugin packages under `plugin/`/`plugins/` are
-  auto-discovered at boot and on inventory polls (so a launcher that
-  provisions a bridge after boot is picked up without a restart), and
-  `GET /api/plugin` serves the contract's `Plugin.Info` (`source`, `features`,
-  `state.status`) instead of a private `state:"loaded"` string. v2
-  `ctx.tool.transform` is now real: the editor runs, tools are advertised
-  with their JSON Schema and execute through the sidecar (`D-V2-TOOL-EDITOR`
-  closed).
-
-### Fixed
-- **Launcher-injected plugin config is read.** `OPENCODE_CONFIG` and
-  `OPENCODE_CONFIG_CONTENT` were documented upstream flags but never read, so
-  Paseo's bridge — a `plugin` tuple inside `OPENCODE_CONFIG_CONTENT` —
-  silently produced zero plugins and its `tool`/`shell.env` hooks were
-  missing. Both channels now layer last (content wins for scalars, plugin
-  declarations accumulate), `file://` plugin URLs
-  and plugin directories resolve, and the v2 `plugins: [{package, options}]`
-  form loads with `options ?? {}`. Malformed injected JSON fails boot loudly;
-  the value is never logged (it carries launcher tokens).
 
 ## 0.7.0
 

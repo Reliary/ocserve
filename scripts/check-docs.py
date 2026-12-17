@@ -306,6 +306,172 @@ def check_divergence_undeclared() -> list[str]:
     return findings
 
 
+def _spec_op_count(path: str) -> int:
+    import json
+    d = json.load(open(path, encoding="utf-8"))
+    n = 0
+    for item in d.get("paths", {}).values():
+        for m in item:
+            if m.lower() in ("get", "post", "put", "patch", "delete", "head", "options"):
+                n += 1
+    return n
+
+
+def check_docs_index() -> list[str]:
+    """Every top-level doc must be listed in docs-README.md (AGENTS §1)."""
+    idx = os.path.join(ROOT, "docs-README.md")
+    if not os.path.isfile(idx):
+        return ["docs-README.md missing"]
+    text = open(idx, encoding="utf-8", errors="ignore").read()
+    bad = []
+    for name in sorted(os.path.basename(p) for p in __import__("pathlib").Path(ROOT).glob("*.md")):
+        if name == "docs-README.md":
+            continue
+        if f"`{name}`" not in text:
+            bad.append(f"docs-README.md: top-level doc `{name}` is not indexed")
+    return bad
+
+
+def check_agents_doc_map_dupes() -> list[str]:
+    p = os.path.join(ROOT, "AGENTS.md")
+    if not os.path.isfile(p):
+        return []
+    bad = []
+    counts: dict[str, int] = {}
+    in_map = False
+    for i, line in enumerate(open(p, encoding="utf-8", errors="ignore"), 1):
+        if line.startswith("## 1. Documentation map"):
+            in_map = True
+            continue
+        if in_map and line.startswith("## "):
+            break
+        if in_map and line.startswith("| `"):
+            m = re.match(r"\| `([^`]+)`", line)
+            if m:
+                counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+    for name, n in counts.items():
+        if n > 1:
+            bad.append(f"AGENTS.md: doc-map row for `{name}` appears {n} times")
+    return bad
+
+
+def _fenced_blocks(text: str, lang: str):
+    out = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == f"```{lang}":
+            j = i + 1
+            while j < len(lines) and not lines[j].strip().startswith("```"):
+                j += 1
+            out.append((i + 1, "\n".join(lines[i + 1 : j])))
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def check_toml_sections() -> list[str]:
+    """Every TOML section shown in docs must exist in the server config parser."""
+    bad = []
+    server = open(os.path.join(ROOT, "crates/ocserve-cli/src/server_config.rs"), encoding="utf-8", errors="ignore").read()
+    allowed = set(re.findall(r"^\s*pub\s+([a-z_]+)\s*:", server, re.M))
+    allowed.add("server")
+    for name in DOCS:
+        text = open(os.path.join(ROOT, name), encoding="utf-8", errors="ignore").read()
+        for lineno, block in _fenced_blocks(text, "toml"):
+            for sec in re.findall(r"^\s*\[([a-zA-Z0-9_.-]+)\]", block, re.M):
+                base = sec.split(".")[0]
+                if base not in allowed:
+                    bad.append(f"{name}:{lineno}: TOML section [{sec}] does not exist in ServerCfg")
+    return bad
+
+
+def check_changelog_dupes() -> list[str]:
+    p = os.path.join(ROOT, "CHANGELOG.md")
+    if not os.path.isfile(p):
+        return []
+    seen: dict[str, int] = {}
+    bad = []
+    for i, line in enumerate(open(p, encoding="utf-8", errors="ignore"), 1):
+        if line.startswith("- "):
+            k = line.strip()
+            if k in seen:
+                bad.append(f"CHANGELOG.md:{i}: duplicate bullet also at line {seen[k]}")
+            else:
+                seen[k] = i
+    return bad
+
+
+def check_metric_names() -> list[str]:
+    """Metric identifiers named in the SRE metric table must exist in source."""
+    import pathlib
+    sre = os.path.join(ROOT, "SRE.md")
+    if not os.path.isfile(sre):
+        return []
+    src = []
+    for f in pathlib.Path(ROOT, "crates").rglob("*.rs"):
+        src.append(f.read_text(encoding="utf-8", errors="ignore"))
+    blob = "\n".join(src)
+    # explicit documented gaps (not emitted today)
+    allow = {
+        "query_duration_seconds", "checkpoint_duration_seconds",
+        "blob_orphans", "blob_missing_total",
+    }
+    bad = []
+    for i, line in enumerate(open(sre, encoding="utf-8", errors="ignore"), 1):
+        if not line.startswith("|") or "|" not in line[1:]:
+            continue
+        cell = line.split("|")[1]
+        if "`" not in cell:
+            continue
+        for tok in re.findall(r"`([a-z][a-z0-9_]+)(?:\{[^`]*\})?(?:\s*[,/]\s*`[a-z][a-z0-9_]+`(?:\{[^`]*\})?)*`?", cell):
+            for name in re.findall(r"[a-z][a-z0-9_]+", tok):
+                if name in ("route", "method", "provider", "model", "result", "part", "source", "type", "dir", "op", "reason", "hook", "dropped", "bucket", "finish", "mode", "usage"):
+                    continue
+                if name in allow:
+                    continue
+                if name.startswith(("ocserve_", "llm_", "sse_", "query_", "checkpoint_", "blob_")):
+                    if name not in blob:
+                        bad.append(f"SRE.md:{i}: metric `{name}` is not emitted anywhere in crates/")
+    return bad
+
+
+def check_current_pins() -> list[str]:
+    """README/PLAN must state the pins currently in source, and generated env doc
+    must not carry a hand-edited stale v2-only count."""
+    bad = []
+    fc = os.path.join(ROOT, "crates/ocserve-llm/src/lib.rs")
+    sc = os.path.join(ROOT, "crates/ocserve-core/src/spec.rs")
+    if os.path.isfile(fc) and os.path.isfile(sc):
+        fv = re.search(r'FREEZE_VERSION: &str = "([^"]+)"', open(fc).read()).group(1)
+        vv = re.search(r'V2_TAG: &str = "([^"]+)"', open(sc).read()).group(1)
+        for doc in ("README.md", "PLAN.md"):
+            path = os.path.join(ROOT, doc)
+            if not os.path.isfile(path):
+                continue
+            text = open(path, encoding="utf-8", errors="ignore").read()
+            if fv not in text:
+                bad.append(f"{doc}: current v1 pin {fv} is not mentioned")
+            if vv not in text:
+                bad.append(f"{doc}: current v2 pin {vv} is not mentioned")
+    envc = os.path.join(ROOT, "crates/ocserve-core/src/env_contract.rs")
+    if os.path.isfile(envc) and "96 v2-only" in open(envc).read():
+        bad.append("env_contract.rs: stale '96 v2-only' count (should match v2-only table)")
+    v1 = os.path.join(ROOT, "crates/ocserve-core/assets/openapi/v1.json")
+    v2 = os.path.join(ROOT, "crates/ocserve-core/assets/openapi/v2.json")
+    if os.path.isfile(v1) and os.path.isfile(v2):
+        n1, n2 = _spec_op_count(v1), _spec_op_count(v2)
+        readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8", errors="ignore").read()
+        for label, n in (("v1", n1), ("v2", n2)):
+            if f"{n} of {n} operations" not in readme:
+                bad.append(f"README.md: coverage count `{n} of {n} operations` ({label}) missing or stale")
+    af = os.path.join(ROOT, "scripts/acquire-freeze.sh")
+    if os.path.isfile(af) and re.search(r"FREEZE_VERSION:-[0-9]", open(af).read()):
+        bad.append("scripts/acquire-freeze.sh: hardcoded freeze default instead of reading FREEZE_VERSION")
+    return bad
+
+
 def run_all() -> list[str]:
     return (
         check_dead_paths()
@@ -314,6 +480,12 @@ def run_all() -> list[str]:
         + check_closed_divergence_reopened()
         + check_em_dashes()
         + check_divergence_undeclared()
+        + check_docs_index()
+        + check_agents_doc_map_dupes()
+        + check_toml_sections()
+        + check_changelog_dupes()
+        + check_metric_names()
+        + check_current_pins()
     )
 
 
@@ -391,6 +563,28 @@ def selftest() -> int:
     finally:
         shutil.move(em_backup, em_victim)
 
+    # plant an unindexed doc
+    probe = os.path.join(ROOT, "__rule31_selftest_doc.md")
+    caught_index = False
+    try:
+        open(probe, "w", encoding="utf-8").write("# selftest\n")
+        caught_index = any("__rule31_selftest_doc.md" in x for x in run_all())
+    finally:
+        if os.path.exists(probe):
+            os.remove(probe)
+
+    # plant a nonexistent TOML section in a toml block
+    toc_victim = os.path.join(ROOT, "SRE.md")
+    toc_backup = toc_victim + ".lintbak"
+    shutil.copy2(toc_victim, toc_backup)
+    caught_toml = False
+    try:
+        with open(toc_victim, "a", encoding="utf-8") as f:
+            f.write("\n```toml\n[nonexistent]\nx = 1\n```\n")
+        caught_toml = any("does not exist in ServerCfg" in x for x in run_all())
+    finally:
+        shutil.move(toc_backup, toc_victim)
+
     if (
         caught_path
         and caught_rule
@@ -398,17 +592,19 @@ def selftest() -> int:
         and caught_placeholder
         and caught_div
         and caught_em
+        and caught_index
+        and caught_toml
     ):
         print(
             "selftest: PASS (dead path + bogus rule ref + reopened closed "
             "divergence + undeclared divergence + dead placeholder dir + em dash "
-            "all detected)"
+            "+ unindexed doc + bogus TOML section all detected)"
         )
         return 0
     print(
         f"selftest: FAIL (path={caught_path} rule={caught_rule} closed={caught_closed} "
         f"placeholder={caught_placeholder} undeclared={caught_div} "
-        f"em_dash={caught_em}) - guard is vacuous",
+        f"em_dash={caught_em} index={caught_index} toml={caught_toml}) - guard is vacuous",
         file=sys.stderr,
     )
     return 1

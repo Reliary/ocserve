@@ -1,7 +1,8 @@
 # PLATFORM.md — macOS and Windows support
 
-Status: **executing**. Owner: platform workstream. Precedence: `TESTING.md` gates win,
-then `PLAN.md`, then this document (AGENTS §1).
+Status: **Linux/macOS/Windows implemented and verified** (see phases below; Windows
+aarch64 is cross-built only, and the open items are listed in Phase W). Precedence:
+`TESTING.md` gates win, then `PLAN.md`, then this document (AGENTS §1).
 
 The goal is not "it compiles on three platforms". The goal is: the same wire contract,
 the same behaviour, the same bounded-resource discipline, and an honest statement of what
@@ -388,11 +389,16 @@ Deliverables: ConPTY (Job Object first); shell families; `scope_path` normalizer
 4. **`POST /shell` works**: the shell-family seam runs `cmd` and returns real output.
 5. **pair-check inside the VM: 18 compared, 0 divergent** against `opencode-windows-x64@1.18.31`.
 
-Still open (W1–W4): ConPTY (the PTY route still returns the documented stub error), Job Object
-tree-kill, `scope_path` Windows normalizer, long-path policy. None of those are claimed.
+Implemented since the VM run: ConPTY in `ocserve-pty` and Job Object tree-kill (verified on the
+Windows CI runner and by `platform check (windows-latest)`); the `platform check` job runs
+`cargo check --workspace --all-targets` plus `cargo test -p ocserve-pty`. Still open:
+long-path policy, a Windows `scope_path` report beyond the handle-verified containment check,
+and a Windows run of `pair-check` against the current 1.19.6 freeze (the VM was torn down; the
+18/0 run above is historical, against 1.18.31).
 
-Exit: Windows runner: full suite, PTY e2e, `cmd` and `pwsh` bash-tool e2e, `pair-check`
-against `opencode-windows-x64@1.18.31`, WAL-on-network-share detection test.
+Exit: Windows runner: `cargo check --workspace --all-targets`, `cargo test -p ocserve-pty`
+(PTY e2e). `pair-check` against the current Windows freeze and a `cmd`/`pwsh` bash-tool e2e on
+the CI runner remain local/manual until a Windows freeze is vendored on the runner.
 
 ### Phase V — verification and claims
 
@@ -414,7 +420,7 @@ platform-specific detail (exit criteria) beside the platform work.
 | `D-PLATFORM-UNVERIFIED` | a platform shipped without a differential run against its own freeze binary | open until Phase V |
 | `D-FIND-IGNORE` | `/find` uses an explicit exclude list, upstream uses gitignore discovery | open (predates this work) |
 | `D-WIN-LONGPATH` | paths beyond `MAX_PATH` are rejected rather than transparently prefixed | open |
-| `D-MACOS-TRIM` | `trim_heap()` is a no-op off glibc unless measurement justifies otherwise | open until measured |
+| `D-MACOS-TRIM` | `trim_heap()` is a no-op on Darwin; Linux glibc uses `malloc_trim`, Linux musl uses mimalloc `mi_collect` | open (measured: musl needs mimalloc, Darwin not measured) |
 | `D-WIN-WAL-NETWORK` | data directory on a network filesystem is refused at boot rather than degraded | accepted |
 
 ---

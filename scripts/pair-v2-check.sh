@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pair-v2-check — LIVE 2.0.28 ↔ ocserve v2 differential (V2-PLAN.md P5).
+# pair-v2-check — LIVE pinned-v2 ↔ ocserve v2 differential (V2-PLAN.md P5).
 #
 # Boots the REAL @opencode/cli-linux-x64@2.0.28 binary and ocserve
 # (OCSERVE_V2=1) under temp HOMEs, then diffs the L3-lite surface:

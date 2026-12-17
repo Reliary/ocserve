@@ -38,7 +38,7 @@ on 1.19.6.
 
 | | ocserve | upstream 1.18.31 |
 |---|---:|---:|
-| binary | 68 MB | 177 MB |
+| binary | 72 MB | 177 MB |
 | server RSS, steady | 227 MB | 3,712 MB |
 | boot to healthy | 0.6 s | 4.7 s |
 | read p95 | 0 to 2 ms | 8 to 15 ms |
@@ -90,8 +90,8 @@ aarch64. Each tarball has its own `.sha256`, and the release carries a combined
 `SHA256SUMS`.
 
 ```sh
-tar xzf ocserve-v0.7.4-linux-x86_64.tar.gz
-./ocserve-v0.7.4-linux-x86_64/ocserve --version
+tar xzf ocserve-v0.7.6-linux-x86_64.tar.gz
+./ocserve-v0.7.6-linux-x86_64/ocserve --version
 ```
 
 ### From source
@@ -112,7 +112,7 @@ implicitly):
 ```
 
 `scripts/fetch-release.sh --platform linux-x86_64-musl` selects the static
-build, and a positional tag (`scripts/fetch-release.sh v0.7.4`) pins a version.
+build, and a positional tag (`scripts/fetch-release.sh v0.7.6`) pins a version.
 `install.sh --bin <path>` installs a binary you already have (for example one
 you built) and renders the unit to point at it. `install.sh --bin-only` is the
 different, common case: place the binary and leave systemd untouched.
@@ -131,12 +131,16 @@ opencode attach http://localhost:4096   # the real TUI
 ```
 
 Or open `http://localhost:4096` in a browser. ocserve serves the opencode web
-app itself, embedded and version-matched to the frozen server, the same way
-`opencode serve` does. It does not proxy to a remote site, so it works offline.
+app itself, embedded and version-matched to each contract: the 1.19.6 bundle
+for the v1 surface and the 2.2.5 bundle when the v2 surface is enabled, the
+same way `opencode serve` does. It does not proxy to a remote site, so it
+works offline.
 
 Data lives in `~/.local/share/ocserve` (`OCSERVE_DATA_DIR` overrides). It reads
-your existing `~/.config/opencode/opencode.json`, auth, and model cache
-read-only, and never writes to them. To bring history across:
+your existing `~/.config/opencode/opencode.json`, auth, and model cache.
+`PATCH /config` writes the shared opencode config by default (the drop-in
+contract); set `OCSERVE_CONFIG_WRITE=overlay` to keep edits in
+`~/.config/ocserve/config.json` instead. To bring history across:
 
 ```sh
 ocserve import --source ~/.local/share/opencode/opencode.db
@@ -208,8 +212,8 @@ Every v2 `/api/*` operation is bound (169 of 169), including the routes the
 current TUI calls while booting, so a 2.x TUI attaches and lists sessions.
 Checked live against the real `@opencode/cli` 2.2.5 binary:
 
-- `scripts/pair-v2-check.sh`: 55 vectors, 0 divergences
-- `scripts/spec-validate-v2.sh`: 38 checked, 0 violations
+- `scripts/pair-v2-check.sh`: 0 divergences
+- `scripts/spec-validate-v2.sh`: 0 contract violations
 
 Everything that exists only in the 2.x contract is behind `OCSERVE_V2=1` and
 answers a clean JSON 404 without it, so pointing this at an existing 1.x install
@@ -299,7 +303,8 @@ this README comes from Linux, on one machine, against the same frozen binary.
 
 MIT. Upstream opencode is also MIT, and its notice is retained. See `LICENSE`
 and `THIRD-PARTY.md`. This is an independent implementation, not a fork: it
-never modifies upstream, and it reads upstream config files read-only.
+does not modify the upstream project; config edits from `PATCH /config` write
+the shared opencode config unless `OCSERVE_CONFIG_WRITE=overlay` is set.
 
 ## Build
 
@@ -309,7 +314,9 @@ cargo build --release            # stable Rust 1.98+
 
 ## Gates
 
-Every commit runs these; CI runs them too:
+The required CI checks run these, and the pre-commit hook enforces the
+banned-string and traceability checks. Run the full set locally (builds on the
+build host via `scripts/remote-build.sh`):
 
 ```sh
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings \
@@ -356,7 +363,7 @@ those properties in `~/.config/systemd/user/ocserve-build.slice` and pass
 (`nohup cargo build &`): it stays in the tool class and is capped with it.
 
 The service itself weights CPU so the API wins over its child classes and
-caps each class separately (see `SRE.md` section 5.5). It does not set
+caps each class separately (see `SRE.md` section 5, containment item 5). It does not set
 `CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS` or a build CPU quota.
 
 ## Unmanaged resource policy

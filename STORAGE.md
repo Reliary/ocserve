@@ -6,7 +6,7 @@ by direct execution — not from documentation.
 
 ## 0. Version gate (non-negotiable)
 
-- `rusqlite` **≥0.40 with `features = ["bundled"]`** (0.40.2 current) → bundles SQLite ≥3.53.
+- `rusqlite` **0.44 with `features = ["bundled"]`** (Cargo.toml today) → bundles SQLite ≥3.53; the original gate was ≥0.40.2.
 - Boot assert: `SELECT sqlite_version()` ≥ **3.51.3** (WAL-reset corruption fix, 2026-03-13).
   Failure = refuse to start with actionable message (fail-fast).
 - System `libsqlite3` is never used (variability, unknown compile flags).
@@ -275,9 +275,9 @@ from `reliary8/.../schema.rs:45-52`).
 
 ## 6. Architecture notes
 
-- `page_size` is immutable under WAL → decided per-machine at creation: x86 NVMe = 4096;
-  if an arm64 host with 16K pages ever runs ocserve, creation profile uses 16384 (documented
-  in `doctor --show-pragmas`).
+- `page_size` is immutable under WAL and is always **4096** in the creation profile
+  (`pragma::create_new`); there is no per-architecture 16384 branch and no
+  `doctor --show-pragmas` command (the `16384` on arm64 idea was never implemented).
 - No `target-cpu` effects on SQLite; compile flags are the bundled defaults + our needs
   (FTS5, JSON1, STAT4 all default-on in bundled).
 - SIMD: SQLite's built-in; we do not hand-roll. zstd and sha2 dispatch to CPU features
@@ -286,7 +286,7 @@ from `reliary8/.../schema.rs:45-52`).
 ## 7. CI gates (storage)
 
 1. `EXPLAIN QUERY PLAN` audit: any `SCAN` on a table projected to exceed 10 k rows = fail.
-2. Full-scan detector runtime: any query > 1 s recorded → fail (metric `query_ms{max}`).
+2. Full-scan detector runtime: any query > 1 s recorded → fail (planned; the metric is not wired today).
 3. p95 session-list < 50 ms (≥1000 samples; fail > 60 ms to absorb runner noise).
 4. 10-minute accelerated soak: RSS < 300 MB, `wal_bytes` < 128 MB, freelist ratio stable.
 5. SIGKILL fuzz (blob/DB protocol) ×1000 iterations: boot clean, no dangling refs.
@@ -294,6 +294,11 @@ from `reliary8/.../schema.rs:45-52`).
 7. Import fixture (incl. 122 MB row): peak RSS < 300 MB, canonical hash equality.
 
 ## Schema versions (continued)
+The current schema is **v21** (`crates/ocserve-store/src/schema.rs` `SCHEMA_VERSION = 21`);
+every migration step is one transaction (DDL + `user_version`) and fresh DBs get the current
+DDL directly. The per-version detail below is the 2026-10 record for the early versions;
+consult `schema.rs` for the current set.
+
 - **v6**: `import_sync(session_id TEXT PRIMARY KEY, cursor TEXT, last_sync_ms INT)` — legacy-delta
   sync state (dev bridge; plan §17). Migrations run as a step loop (v1-v2 chains no longer
   skip intermediate DDL — fixed with v6).

@@ -96,14 +96,14 @@ pub const CONTRACT: &[Var] = &[
         "OCSERVE_PORT",
         "4096",
         "1-65535",
-        "Listen port. Precedence: --port, then ocserve.toml, then this, then 4096.",
+        "Listen port. Precedence: --port, then OCSERVE_PORT (this), then ocserve.toml, then 4096.",
     ),
     op(
         "Network and files",
         "OCSERVE_HOSTNAME",
         "127.0.0.1",
         "an address",
-        "Bind address. Precedence: --hostname, then ocserve.toml, then this.",
+        "Bind address. Precedence: --hostname, then OCSERVE_HOSTNAME (this), then ocserve.toml, then 127.0.0.1.",
     ),
     op(
         "Network and files",
@@ -438,7 +438,7 @@ pub const CONTRACT: &[Var] = &[
         "OCSERVE_V2",
         "off",
         "1 enables",
-        "The 96 v2-only operations (opencode 2 engine and routes).",
+        "The 123 v2-only operations (opencode 2 engine and routes).",
     ),
     op(
         "Config, sync and platform",
@@ -662,7 +662,7 @@ pub fn reference_markdown() -> String {
          | `OPENCODE_DISABLE_MODELS_FETCH` | Disable catalog refresh. |\n\
          | `OPENCODE_CONFIG` | Load an additional explicit config file over the global one (missing file warns; malformed is fatal). |\n\
          | `OPENCODE_CONFIG_CONTENT` | Inline JSON merged as the final local config layer (launchers inject plugins this way). |\n\
-         | `OPENCODE_CONFIG_DIR` | Config directory (`opencode.json` **and** `opencode.jsonc` + auto-discovered `plugin/`/`plugins/`); defaults to `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`. The project tree (`./opencode.json(c)`, `.opencode/opencode.json(c)` up to the filesystem root) is merged on top. |\n\
+         | `OPENCODE_CONFIG_DIR` | Config directory (`opencode.json` **and** `opencode.jsonc` + auto-discovered `plugin/`/`plugins/`); defaults to `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`. The project tree (`./opencode.json(c)`, `.opencode/opencode.json(c)` up to the git worktree root, or the filesystem root outside a repo, plus `~/.opencode`) is merged on top. |\n\
          | `OPENCODE_DISABLE_PROJECT_CONFIG` | `1`/`true` skips the project-tree config walk; the global files still load. |\n",
     );
     out

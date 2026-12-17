@@ -14,85 +14,111 @@ No per-architecture flags are set today, so the release binary runs on any x86-6
 `RUSTFLAGS`/`CFLAGS` overrides remain available for a local, measured experiment; a change
 is adopted only if it clears the A/B keep-rule (`PERF-10X.md` Phase IV).
 
-## 1. Fail-fast
+## 1. Fail-fast (what `ocserve serve` actually checks)
 
-**Boot self-check (`ocserve serve` refuses to start unless all pass):**
-- `sqlite_version() ≥ 3.51.3` (WAL-reset fix) — bundled rusqlite ≥0.40.2, never system lib
-- FTS5 create + insert + match roundtrip on temp file (catches broken builds — we hit exactly
-  such a build during planning: `content=''` constructor fails on box's 3.53.0)
-- Data dir + WAL dir writable; free disk > 2× WAL limit; `auto_vacuum=INCREMENTAL` present
-  before first table (asserted via `PRAGMA auto_vacuum` on the created DB)
-- `ocserve.toml`: `deny_unknown_fields` — unknown key = **fatal** (reliary8 warns and proceeds;
-  we don't copy that)
-- Plugin bundle manifest hash matches install-time record; MCP server configs parse
-- Bind probe on the port (fail before systemd restart-loop)
+**Boot checks (`ocserve::boot_checks`, refuses to start on failure):**
+- `sqlite_version() ≥ 3.51.3` (WAL-reset fix) — bundled SQLite only, never system
+  libsqlite3
+- FTS5 create + insert + match roundtrip on the real DB (catches broken builds — we hit
+  exactly such a build during planning: `content=''` constructor fails on box's 3.53.0)
+- Data dir writable (write probe); free disk below 128 MB (2× the 64 MB WAL
+  `journal_size_limit`) is fatal; the `df` probe falling back to a warning is loud, not
+  silent
+- `ocserve.toml`: `deny_unknown_fields` — unknown key = **fatal** (reliary8 warns and
+  proceeds; we don't copy that)
+- Schema migration runs in one transaction per step (DDL + `user_version` together) and
+  the DB opens with the creation/reopen pragma profile (`auto_vacuum=INCREMENTAL`,
+  `page_size=4096`, WAL, `synchronous=NORMAL`, 16 MB writer cache, 32-entry prepared
+  statement cache)
 
-**Runtime fail-fast:**
-- `panic=abort` + `clippy::unwrap_used` denied in server crates: a bug crashes, not corrupts
-- Panic hook: structured log with task context + last HTTP route + session id, then abort
-  (systemd `Restart=on-failure` recovers; `RestartSec=5`, `StartLimitBurst` respected)
-- Readiness vs liveness split: `/global/health` returns 503 with reason when the store
-  degrades (quick_check fail, disk full) — systemd/`health` probe sees it
-- Writer queue depth > hard cap → prompt admission returns 503 (backpressure), never unbounded
-  memory growth
-- Blob/DB inconsistency at boot → refuse to serve with `doctor` command printed (repair first)
+**Also fatal at boot (not in `boot_checks` but refuses to start):** binding a
+non-loopback address with `auth_mode=off` (`server_config::reject_open_nonloopback`),
+and an invalid `ocserve.toml` / `OCSERVE_*` value (`OCSERVE_PORT` parse, auth mode).
+MCP preflight is probe-only: a dead MCP server is reported and the server still starts.
+
+**Runtime behaviour:**
+- `panic=abort` + zero `unwrap`/`expect` in server paths by review (no clippy
+  `unwrap_used` lint is wired). A panic aborts the process and systemd's
+  `Restart=on-failure`, `RestartSec=5`, `StartLimitBurst=5` /
+  `StartLimitIntervalSec=60` recover it. There is no custom panic hook.
+- `/global/health` is liveness only: always `200 {"healthy":true,"version":"<pin>"}`
+  (no 503 readiness state and no quick_check at request time; `ocserve doctor` runs
+  `PRAGMA quick_check` on demand).
+- Prompt admission returns 503 `ServiceUnavailableError` when bounded gates are full
+  (e.g. the 64-entry prompt-lock map); writer queue depth is a gauge, not an admission
+  gate.
+- Blob/DB inconsistencies are reported by `ocserve doctor` and repaired by the boot
+  recovery paths where implemented (interrupted-import backfill, trigger self-heal);
+  there is no generic "refuse to serve" gate.
+
+**Not implemented (recorded as gaps, not claimed above):** plugin bundle manifest-hash
+verification, fatal MCP config validation, a pre-bind port probe, a panic hook with
+task/route/session context, health-503 readiness, and a generic blob/DB boot refusal.
 
 ## 2. Metrics
 
-Exposed on an internal `127.0.0.1` `/metrics` (Prometheus text format, `metrics` + `metrics-exporter-prometheus`),
-behind the same auth as the rest:
+Prometheus text format on the main HTTP port at `/metrics` (hand-rolled registry in
+`ocserve-metrics`; no external `metrics` crate, no separate bind port), behind the
+same auth middleware as every route:
 
 | Metric | Type | Feeds KPI |
 |---|---|---|
-| `http_request_duration_seconds{route,method}` | histogram **+ separate `*_max` gauge** | p95 list <50 ms; *max* <1 s (KPI is max, not p99) |
-| `query_duration_seconds{query}` | histogram + max gauge | "no query >1 s" |
-| `sse_clients`, `sse_events_total` | gauge/counter | soak, fanout sanity |
-| `event_ring_lag{session}` | gauge | ring overflow alarm |
-| `wal_bytes` | gauge | WAL alarm >128 MB |
-| `checkpoint_duration_seconds{result}` | histogram | stall <250 ms |
-| `writer_queue_depth` | gauge | backpressure trigger |
-| `plugin_hook_duration_seconds{hook,result}` | histogram | 30 s deadline monitoring |
+| `ocserve_http_request_duration_seconds{route,method}` | duration histogram + `_max` | p95 list <50 ms; *max* <1 s (KPI is max, not p99) |
+| `ocserve_requests_total` | counter | request rate |
+| `ocserve_sse_clients`, `ocserve_sse_events_total` | gauge/counter | soak, fanout sanity |
+| `ocserve_event_ring_lag_total`, `ocserve_event_ring_depth`, `ocserve_event_ring_bytes`, `ocserve_event_ring_evicted_total` | counter/gauge | ring overflow alarm |
+| `ocserve_wal_bytes` | gauge | WAL alarm >128 MB |
+| `ocserve_writer_queue_depth` | gauge | writer backpressure |
+| `ocserve_plugin_hook_duration_seconds{hook,result}`, `ocserve_plugin_hook_timeout_total`, `ocserve_plugin_hook_errors_total` | duration/counter | hook deadline monitoring |
+| `ocserve_plugin_tool_duration_seconds`, `ocserve_plugin_tool_total`, `ocserve_plugin_tool_skipped_total` | duration/counter | plugin tools |
 | `ocserve_config_reload_total{result}` | counter | hot-reload health: `ok`/`mcp` per applied reload; sustained `error` = broken config file (fail-safe keeps old state serving) |
 | `ocserve_prompt_rss_start_bytes` / `ocserve_prompt_rss_delta_bytes` | gauge | OOM phase attribution: RSS at prompt start and peak−delta during the run (Drop-emitted — every exit path incl. bails; last-prompt semantics; paired with the 15s serve sampler for continuous history) |
 | `ocserve_db_opens_total` | counter | reader-open cost per prompt (delta over the run; KPI ≤3/prompt; approximate under parallel sessions) |
-| `ocserve_sync_tick` | duration | legacy-sync tick cost (the idle-jump suspect until measured — 11 msgs total says likely tiny) |
+| `ocserve_sync_tick` | duration | legacy-sync tick cost |
 | `ocserve_db_bytes` | gauge | DB file growth (MEMORY §7.6 KPI; policy trigger at ≥5 GB / ≥1k sessions) |
 | `ocserve_history_truncated_total{dropped}` | counter | prompt-history budget trips (8 MB, tail-weighted) — silent context loss made measurable |
-| `ocserve_prompt_history_load_total{mode}` | counter | bounded prompt load: `full` / `window_budget` / `window_compaction`. A sustained `full` on a large session means the window could not be proven equivalent and the pre-change cost is back (the corpus probe is the byte-identity gate) |
-| `ocserve_provider_prefix_changed_total{part}` | counter | KV/prefix cache invalidation attribution: `part="system"` (system prompt changed) or `part="tools"` (tool schema array changed) between two requests on the same session. A rising count on a stable config is a cache-busting regression worth a look |
-| `ocserve_db_commit_observed_total{source}` | counter | commits noticed through the long-lived `PRAGMA data_version` reader; `local_or_mixed` means a local Writer commit also occurred, `other_connection_only` means no local Writer commit occurred in the interval. Both invalidate list/page/search caches. SQLite cannot prove the other connection belongs to another process; only `other_connection_only` is logged |
-| `ocserve_db_commit_poll_errors_total{source}` | counter | the watcher could not read `PRAGMA data_version`; caches may stop invalidating while this rises |
-| soak CSV `oc_rss` column | sample | native opencode RSS = the future-usage ceiling model (MEMORY §7.6) |
-| `ocserve_prompt_rounds_total{bucket,finish}` | counter | uncensored rounds-per-turn distribution: `bucket` = 0-9/10-19/20-39/40-79/80-159/160+, `finish` = `done`/`error`/`capped` — the K-AUTONOMY telemetry the old flat cap made unmeasurable (right-censored at 25) |
-| `ocserve_plugin_normalize_total{result}` | counter | plugin normalizer health (D1): sustained `error` = builds failing → raw fallback; `warm` on every load after first boot; `disabled` only when kill-switched |
-| `rss_bytes`, `rss_peak_bytes`, `mcp_*` | gauge | 300 MB budget |
-| `blob_orphans`, `blob_missing_total` | gauge/counter | storage integrity |
-| `llm_request_duration_seconds{provider,model}`, `llm_ttft_seconds`, `llm_stream_errors_total` | histogram/counter | provider health (S6) |
-| `events_emitted_total{type}` | counter | contract drift evidence |
+| `ocserve_prompt_history_load_total{mode}` | counter | bounded prompt load: `full` / `window_budget` / `window_compaction`. A sustained `full` on a large session means the window could not be proven equivalent |
+| `ocserve_provider_prefix_changed_total{part}` | counter | KV/prefix cache invalidation attribution: `part="system"` or `part="tools"` changed between two requests on the same session |
+| `ocserve_db_commit_observed_total{source}` | counter | commits noticed through the long-lived `PRAGMA data_version` reader; `local_or_mixed` / `other_connection_only` |
+| `ocserve_db_commit_poll_errors_total{source}` | counter | the watcher could not read `PRAGMA data_version` |
+| soak CSV `oc_rss` column | sample | native opencode RSS = the future-usage ceiling model (`MEMORY.md §7.6`) |
+| `ocserve_prompt_rounds_total{bucket,finish}` | counter | uncensored rounds-per-turn distribution |
+| `ocserve_plugin_normalize_total{result}` | counter | plugin normalizer health (D1) |
+| `ocserve_rss_bytes`, `ocserve_rss_peak_bytes` | gauge | 300 MB RSS budget |
+| `ocserve_sidecar_rss_bytes`, `ocserve_sidecar_recycle_total{reason}`, `ocserve_plugin_sidecar_up` | gauge/counter | sidecar boundary and L1 recycle |
+| `ocserve_mcp_connected`, `ocserve_mcp_trust_total`, `ocserve_mcp_tool_flagged_total`, `ocserve_mcp_tool_blocked_total`, `ocserve_mcp_tool_drift_total`, `ocserve_mcp_tool_dropped_total` | gauge/counter | MCP trust / TOFU |
+| `ocserve_llm_request_duration_seconds{provider,model}`, `ocserve_llm_ttft_seconds{provider,model}`, `ocserve_llm_stream_errors_total{provider,model}`, `ocserve_llm_cache_tokens_total{provider,dir}` | duration/counter | provider health and cache read tokens |
+| `ocserve_events_emitted_total{type}` | counter | contract drift evidence |
+| `ocserve_snapshot_ops_seconds{op}`, `ocserve_snapshot_capture_total`, `ocserve_snapshot_git_timeouts_total` | duration/counter | snapshot/revert cost |
+| `ocserve_sift_total`, `ocserve_sift_bytes_total` | counter | sift gate usage |
 
-Structured logging: `tracing` + `tracing-subscriber` JSON to stderr, `RUST_LOG` filter,
-level per-module (both repos lacked a subscriber init — we ship it).
+**Not emitted today (documented gaps):** `query_duration_seconds` (the "no query >1 s"
+detector is not wired), `checkpoint_duration_seconds`, `blob_orphans`/`blob_missing_total`.
+
+Logging: `tracing` + `tracing-subscriber` plain-text to stderr with an env filter
+(`RUST_LOG`, default `ocserve=info`); JSON output is not enabled by default. Both repos
+lacked a subscriber init — we ship it.
 
 ## 3. Tunability
 
-Single source: `ocserve.toml` (validated at boot, `deny_unknown_fields`) with env overrides
-`OCSERVE_*` for the systemd unit. Declared knobs — nothing is a magic constant in code:
+Single configuration file: `ocserve.toml`, loaded from the data dir, with
+`deny_unknown_fields`. **Today only `[server]` exists** (`port`, `hostname`,
+`auth_mode`, `auth_password_file`); there is no `[store]`/`[events]`/`[plugins]`/`[mcp]`/
+`[runtime]`/`[blob]`/`[metrics]` TOML section — those are environment variables
+(`docs/ENVIRONMENT.md`, generated by `ocserve env-reference`). The declared knobs are:
 
 ```toml
 [server]   port, hostname, auth_mode ("off"|"basic"), auth_password_file
-[store]    writer_cache_kb=16384, reader_cache_kb=4096, reader_pool=4,
-           wal_autocheckpoint_pages=1000, journal_size_limit=67108864,
-           checkpoint_idle_ms=5000, freelist_vacuum_threshold=10000
-[events]   ring_max_per_session=200000, ring_retention_days=30, sse_ring_events=4096
-[plugins]  enabled (env OCSERVE_PLUGIN_RUNTIME=node|bun, OCSERVE_PLUGIN_HEAP_MB,
-           OCSERVE_PLUGIN_NORMALIZE, OCSERVE_PLUGIN_TOOLS; hook budgets via
-           OCSERVE_HOOK_TIMEOUT_MS; no [plugins] TOML section exists)
-[mcp]      request_timeout_s=30, oauth_refresh_skew_s=120
-[runtime]  worker_threads=8, max_blocking_threads=8, thread_stack_kb=1024,
-           rayon_threads=8            # min(8, parallelism) default; env overridable
-[blob]     chunk_bytes=1048576, zstd_level=3, gc_orphan_grace_hours=72
-[metrics]  enabled=true, bind="127.0.0.1:9099"
 ```
+
+Resolution precedence everywhere: explicit flag > `OCSERVE_*` environment variable >
+`ocserve.toml` > built-in default. All runtime knobs live in the env contract
+(`crates/ocserve-core/src/env_contract.rs`, rule 58); defaults include writer cache
+16 MB, reader cache 4 MB × 4 parked readers, event ring 32 MB / 1024 frames,
+`MALLOC_ARENA_MAX=1`, hook budgets via `OCSERVE_HOOK_TIMEOUT_MS`, plugin runtime
+(Bun preferred, Node fallback), preloaded plugin heap 128 MB, worker threads
+`max(8, parallelism)`, blocking pool 16, worker stacks 1 MB.
+
 ### Upgrade and rollback
 
 `scripts/install.sh --release --tag vX.Y.Z` fetches that tag's checksummed
@@ -100,88 +126,16 @@ artifact and installs it at the one stable path the unit executes,
 `~/.local/bin/ocserve`, keeping the previous binary as `ocserve.prev` and
 writing a receipt (`~/.local/share/ocserve/install-receipt`, with the SHA256)
 so the running file can be tied to an artifact. Rollback is the same command
-with the previous tag; 0.5.0 onward keep schema v15, so no downgrade step
-exists. A failed probe leaves the new binary in place but exits non-zero, so
-the operator knows to restore `.prev`.
+with the previous tag, **only to a release with the same schema version**: the
+schema is forward-only (currently v21) and a binary that finds an older
+`user_version` migrates it forward; there is no downgrade path. Before a
+release bump, take the `VACUUM INTO` backup. A failed probe leaves the new
+binary in place but exits non-zero, so the operator knows to restore `.prev`.
 
 Before 0.6.5 the unit executed `target/release/ocserve` while
 `~/.local/bin/ocserve` held the verified download: two different hashes and no
 way to tell which one was live. `install.sh` now places every install at the
 stable path and renders `ExecStart` from it.
-
-Config reload: SIGHUP re-reads safe subset (metrics, log level, ring limits); structural keys
-(store, port) require restart — declared, not guessed. External config-file edits
-(opencode.json / ocserve overlay / auth.json / auth-overlay / models cache / state model)
-hot-reload via poller: `OCSERVE_CONFIG_WATCH=0` disables, `OCSERVE_CONFIG_POLL_MS`
-(default 2000, min 100 — clamped so 0 can never busy-loop); fail-safe at runtime
-(broken file keeps old state, retries; boot stays fail-fast).
-
-Runaway/autonomy knobs — read **once at process start** (restart to change, like
-`OCSERVE_PROVIDER_STALL_SECS`): `OCSERVE_PROMPT_MAX_ROUNDS` (default 0 = unlimited;
-hard cap only — failure is surfaced, never silent) and `OCSERVE_PROMPT_MAX_COST_USD`
-(default 0 = off; hard USD ceiling per prompt). Declared here, not guessed: both
-have kill-criteria tests (`autonomy.rs`) and the bound lives on dollars/visibility,
-not on a magic round count.
-
-History-load knob — `OCSERVE_PROMPT_HISTORY_UNBOUNDED=1` (default unset) forces the
-pre-change whole-session prompt load; read once at boot. It changes only how much is
-READ: the `filter_compacted` selection and the 8 MB trim still apply, so the provider
-request is identical. Unset (default) loads a proven `seq` suffix via
-`ocserve_store::prompt_window` + `load_prompt_history`, falling back to the full load
-whenever equivalence cannot be shown. Proof and negative controls:
-`crates/ocserve-store/tests/prompt_window.rs`, `prompt.rs::bounded_prompt_load_tests`,
-and the real-corpus probe `bounded_prompt_load_matches_real_corpus` (ignored by
-default; run with `OCSERVE_CORPUS_DB` + `OCSERVE_CORPUS_SESSION`). Guard rule 57 keeps
-every other prompt-path read on the bounded loader.
-
-Plugin normalization knob — `OCSERVE_PLUGIN_NORMALIZE` (default **on**): content-hash-cached
-rolldown normalization of plugin entries at load (D1 — decision record
-`bench/normalizer-spike/D1-PLAN.md`). `=0` skips **before rolldown is constructed** (the
-panic=abort residual gate); loads fall back to the raw entry — never worse than today's
-behavior. Telemetry: `ocserve_plugin_normalize_total{result}` (`warm` hash hit / `built` +
-A2 log line with destination, ms, RSS before→after / `disabled` kill-switch / `error`
-WARN + raw fallback / `passthrough` double-normalize guard).
-
-Provider knob — `OCSERVE_ZEN_KEYLESS` (default **on**): keyless opencode zen
-endpoint (`Bearer public` + the proven discriminator wire — composite UA,
-native session id, ≥2 known tool names; evidence ledger
-`bench/zen-probe/FINDINGS.md` P5/P7/P8 + B1–B7). `OCSERVE_ZEN_KEYLESS=0`
-restores the pre-port behavior (no keyless endpoint → deepseek fallback
-default). Gate flips increment `ocserve_zen_freetier_total`
-(`result="gate"` for a 403 tier rejection, `result="usage_limit"` for a spent
-free allowance) and are checked nightly by the live trio
-(`crates/ocserve-core/tests/zen_live.rs`: positive / text-only / negative — the
-negative proves the wall still exists). A spent allowance surfaces upstream's
-fixed upsell ("Free usage exceeded, subscribe to Go") as a typed
-`APIError{statusCode:429,isRetryable:false}`, not a raw provider body: it is
-terminal, so retrying only produces silent failures.
-
-opencode.ai requests are sent over BoringSSL (hyper-boring), not rustls: their
-free-tier gate fingerprints the TLS ClientHello, so a byte-identical request
-passes from Bun's stack and returns 429 from rustls/OpenSSL/curl (5-stack
-replay, 2026-10-25). Only that host uses the lane; all other providers keep
-rustls. Named divergence `D-ZEN-TLS` in the PLAN §18 ledger.
-
-Retired models are not served. The catalog marks models `status:"deprecated"`
-(48 entries, 37 of them free models under `opencode` on 2026-10-25); freeze
-deletes those, plus `alpha` ones unless `OPENCODE_ENABLE_EXPERIMENTAL_MODELS`
-is set (`provider.ts:1744-1745`). ocserve applies the same rule in
-`build_providers` and when choosing the effective default, so the picker and
-the default can never disagree.
-
-Model catalog (K-MODELS) — same-as-upstream refresh, no operator action
-needed: honors `OPENCODE_MODELS_URL` / `OPENCODE_MODELS_PATH` /
-`OPENCODE_DISABLE_MODELS_FETCH` (upstream truthy: `"1"`/`"true"`); source
-default `https://models.opencode.ai/api.json`; fresh TTL 5 min; the serve
-loop refreshes immediately-if-stale then every 60 min; `ocserve models
-refresh` forces (upstream `opencode models refresh` parity). Shared cache
-`~/.cache/opencode/models.json` (their opencode writes the same file —
-coordination via the same lease under `~/.local/state/opencode/locks/`,
-heartbeat 20 s / stale 60 s); UA mirrors
-`opencode/{channel||latest}/{version||1.18.31}/{client||cli}` (env
-overridable). Corrupt catalog self-heals (remove + refetch) — it never
-fails boot. Visibility: `ocserve_models_refresh_total{result}` + nightly
-`live_fetch_contains_big_pickle`.
 
 ## 4. CPU: measure first, specialize second
 
@@ -474,11 +428,13 @@ other than the async worker (thread identity recorded by a test-only seam).
     `codeql-analysis.yml`; `pr-secret-scan.yml` (gitleaks over the PR range + `.gitleaks.toml`);
     `dependency-review.yml`.
   - **Freeze differentials are LOCAL, not hosted:** the GitHub-hosted runner cannot drive the
-    vendored opencode 1.18.31 (a message POST returns HTTP 500 there — runner-specific;
-    byte-identical binary is green on the dev box). `capdiff` (provider boundary) and
-    `pair-check` (live server-to-server) therefore run in the local `scripts/nightly.sh`, and
-    `scripts/acquire-freeze.sh` stages the freeze binary (npm `opencode-ai@1.18.31`) for a
-    from-scratch box. Promote to PR CI when a self-hosted runner exists.
+    vendored freeze binary (a message POST returns HTTP 500 there — runner-specific;
+    byte-identical binary is green on the dev box). `capdiff` (provider boundary),
+    `pair-check` (live server-to-server), `pair-v2-check`, `spec-validate-v2` and
+    `v2cli-check` therefore run in the local `scripts/nightly.sh`, and
+    `scripts/acquire-freeze.sh` stages the freeze binary for the pinned v1 version
+    (`FREEZE_VERSION` in `ocserve-llm`) from npm (or copies a matching host opencode) for a from-scratch box. Promote to PR CI
+    when a self-hosted runner exists.
   - Scheduled: `hardening.yml` (deny hard gate + unsafe-policy assertion + weekly outdated),
     `fuzz.yml` (new `fuzz/` crate: `sse_parser`, `splice_parser`, `wire_decode`), `bench.yml`.
   - Release: `publish.yml` (tag or manual dry-run; ordered crates.io publish, covers every

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# acquire-freeze — stage the frozen upstream (opencode 1.18.31) for the
-# differential gates (capdiff, pair) on a machine that has no host opencode.
+# acquire-freeze — stage the pinned upstream freeze binary (FREEZE_VERSION,
+# currently 1.19.6) for the differential gates (capdiff, pair, replay) on a
+# machine that has no host opencode.
 #
 # The freeze binary is NEVER committed (185 MB). It is fetched from npm at the
 # pinned version — the same mechanism bench/parity/Dockerfile.upstream-npm uses
@@ -13,10 +14,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VENDOR="bench/parity/vendor/opencode"
-# Positional version wins (bump.sh v1 passes it), then env, then the pinned
-# default. Before this, a positional arg was silently IGNORED and the pinned
-# default staged regardless — `acquire-freeze.sh 1.19.3` fetched 1.18.31.
-WANT="${1:-${OCSERVE_FREEZE_VERSION:-1.18.31}}"
+# Positional version wins (bump.sh v1 passes it), then env, then the source
+# pin (FREEZE_VERSION in ocserve-llm). Before this, a positional arg was
+# silently IGNORED and a hardcoded default staged regardless — a from-scratch
+# box would fetch the wrong freeze.
+PIN_SRC="$(sed -n 's/.*pub const FREEZE_VERSION: &str = "\([^"]*\)".*/\1/p' crates/ocserve-llm/src/lib.rs | head -1)"
+WANT="${1:-${OCSERVE_FREEZE_VERSION:-$PIN_SRC}}"
+[ -n "$WANT" ] || { echo "acquire-freeze: cannot read FREEZE_VERSION from crates/ocserve-llm/src/lib.rs" >&2; exit 2; }
 
 if [ -x "$VENDOR" ] && [ "$("$VENDOR" --version 2>/dev/null | head -1)" = "$WANT" ]; then
   echo "acquire-freeze: $VENDOR already at $WANT"
