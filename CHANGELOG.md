@@ -16,6 +16,9 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   provider payloads. (`D-V2-LEGACY-AUTH` for skipped OAuth entries.)
 
 ### Fixed
+- On macOS the contained-spawn shell wrapper wrote to `/proc/self/oom_score_adj`
+  and appended `No such file or directory` to every bash tool result. The
+  wrapper is now used on Linux only (`K-CONTAIN`).
 - Live v2 events on `GET /api/event` now carry the durable envelope
   `{aggregateID,seq,version}` for events that have a log row. Paseo reads
   `event.durable.seq` for `session.execution.started/succeeded/failed/
