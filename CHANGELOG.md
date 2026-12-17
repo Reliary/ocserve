@@ -7,6 +7,21 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
 ## Unreleased
 
 ### Fixed
+- Live v2 events on `GET /api/event` now carry the durable envelope
+  `{aggregateID,seq,version}` for events that have a log row. Paseo reads
+  `event.durable.seq` for `session.execution.started/succeeded/failed/
+  interrupted`; the live frame used to omit it (the coordinates lived only in
+  the dropped v1 sync twin), so its event consumer threw
+  `Cannot read properties of undefined (reading 'seq')` and reconciled on every
+  reconnect. The live id/seq now equal the durable log row, while `/event`,
+  `/global/event` and the plugin `event` hook keep their frozen v1 shapes.
+- A v2 prompt's `metadata` (Paseo's `metadata.paseoClientMessageId`) is stored
+  on the user message and returned by `GET /api/session/{id}/message` and the
+  live `message.updated` event, so Paseo can match its submitted timeline row
+  instead of rendering the message twice. It is validated as an object (or
+  null) and survives a `chat.message` hook that replaces the message. The v1
+  REST/event shapes still omit the v2-only field.
+
 - The differential-replay gate was position-dependent: it booted the server
   from the checkout, so the checkout's own project config (and any
   `$HOME/.opencode` above an ambient HOME) merged into the served config and

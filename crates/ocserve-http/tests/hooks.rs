@@ -732,7 +732,10 @@ export const PluginModule = {{
   id: "evt-fixture",
   server: async () => ({{
     "event": async (payload) => {{
-      appendFileSync({path:?}, payload.event.type + "\n");
+      appendFileSync(
+        {path:?},
+        payload.event.type + ":" + Object.keys(payload.event).sort().join(",") + "\n",
+      );
     }},
   }}),
 }};
@@ -823,6 +826,15 @@ export default PluginModule.server;
             && got.contains("session.deleted"),
         "event pump must deliver lifecycle events, got:\n{got}"
     );
+    // The plugin `event` hook sees the frozen v1 payload only. Live internal
+    // fields (`durable`, v2-only message `metadata`) must be stripped.
+    for line in got.lines().filter(|line| !line.is_empty()) {
+        let (ty, keys) = line.split_once(':').expect("type:keys fixture line");
+        assert_eq!(
+            keys, "id,properties,type",
+            "plugin event {ty} leaked a v2-only payload field: {line}"
+        );
+    }
 }
 
 #[tokio::test]

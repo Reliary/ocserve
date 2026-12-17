@@ -131,6 +131,28 @@ fn content_projection_maps_all_part_kinds() {
     // arm → len 5, red.
 }
 
+/// A v2 prompt's `metadata` is stored on the user message and must survive
+/// the v2 projection verbatim (Paseo matches its submitted row through
+/// `metadata.paseoClientMessageId`).
+#[test]
+fn user_message_metadata_survives_v2_projection() {
+    let (_dir, db) = seeded_db();
+    let page = vec![(
+        "msg_meta".to_string(),
+        json!({
+            "id": "msg_meta", "role": "user", "time": {"created": 10},
+            "metadata": {"paseoClientMessageId": "test-abc-123", "n": 1},
+        })
+        .to_string(),
+    )];
+    let out = ocserve_store::project_page_v2(&db, &page).unwrap();
+    assert_eq!(
+        out[0]["metadata"],
+        json!({"paseoClientMessageId": "test-abc-123", "n": 1})
+    );
+    // CONTROL: drop the metadata read in project_page_v2 → this is red.
+}
+
 #[test]
 fn assistant_completion_times_survive_v2_projection() {
     let (_dir, db) = seeded_db();

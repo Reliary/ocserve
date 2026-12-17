@@ -2329,9 +2329,17 @@ pub fn start_plugin_event_pump(st: &Arc<AppState>) {
                     let Ok(v) = serde_json::from_str::<Value>(&frame_str) else {
                         continue;
                     };
-                    let Some(payload) = v.get("payload").cloned() else {
+                    let Some(mut payload) = v.get("payload").cloned() else {
                         continue;
                     };
+                    // The plugin `event` hook receives the frozen v1 payload
+                    // {id,type,properties}. `durable` and the v2-only user
+                    // message `metadata` are internal live-frame fields (the
+                    // SSE encoders strip them for v1); never forward them.
+                    if let Some(map) = payload.as_object_mut() {
+                        map.remove("durable");
+                        map.remove("metadata");
+                    }
                     // Handle + drop: event delivery must not hold the sidecar
                     // while a plugin hook elsewhere awaits (2026-10-22 class).
                     let handle = { plug.lock().await.handle() };
@@ -3685,7 +3693,14 @@ async fn get_message_by_id(
         message: format!("{e:#}"),
     })?;
     match found {
-        Some(v) => Ok(axum::Json(v).into_response()),
+        Some(mut v) => {
+            // v2 stores PromptInput.metadata on the user message; the frozen
+            // v1 UserMessage has no such field (the v2 routes project it).
+            if let Some(info) = v.get_mut("info").and_then(serde_json::Value::as_object_mut) {
+                info.remove("metadata");
+            }
+            Ok(axum::Json(v).into_response())
+        }
         None => Err(ApiError::not_found(format!("Message not found: {mid}"))),
     }
 }
@@ -5693,6 +5708,7 @@ async fn post_command(
         system: None,
         variant: cmd.variant.clone(),
         parts: cmd_parts.as_array().cloned().unwrap_or_default(),
+        metadata: None,
     };
     let ctx = build_prompt_context(&st, &req, &id)?;
     let _release = lock_session(&st, &id).await?;
@@ -6006,8 +6022,13 @@ pub(crate) fn emit_durable_http(
             }
         })?;
     let dir = st.paths["directory"].as_str().unwrap_or("/");
-    st.bus
-        .publish(ocserve_core::event::frame(dir, event_type, props.clone()));
+    st.bus.publish(ocserve_core::event::durable_frame(
+        dir,
+        event_type,
+        props.clone(),
+        seq,
+        sid,
+    ));
     st.bus.publish(ocserve_core::event::sync_frame(
         dir, event_type, props, seq as u64, sid,
     ));
@@ -6137,9 +6158,24 @@ fn encode_event_frame(stored: &str, fmt: EventFormat) -> Option<String> {
     // Filtering here also removes roughly a third of the ring traffic those
     // clients never consume.
     if matches!(fmt, EventFormat::Global) {
-        let v: Value = serde_json::from_str(stored).ok()?;
-        v.get("payload")?; // a v2 twin is not a GlobalEvent
-        return Some(stored.to_string());
+        // Durable live frames carry v2-only fields (`durable`, and
+        // `metadata` for a user message) inside `payload`. They must never
+        // reach the frozen v1 GlobalEvent, so strip them before pass-through.
+        // `durable` is emitted only by `durable_frame` and any `metadata` rides
+        // alongside it, so one marker is enough and ordinary v1 frames (e.g.
+        // tool parts with `state.metadata`) still take the byte-identical path.
+        if !stored.contains("\"durable\"") {
+            let v: Value = serde_json::from_str(stored).ok()?;
+            v.get("payload")?; // a v2 twin is not a GlobalEvent
+            return Some(stored.to_string());
+        }
+        let mut v: Value = serde_json::from_str(stored).ok()?;
+        let payload = v.get_mut("payload")?;
+        if let Some(map) = payload.as_object_mut() {
+            map.remove("durable");
+            map.remove("metadata");
+        }
+        return Some(v.to_string());
     }
     let v: Value = serde_json::from_str(stored).ok()?;
     // Already-v2 frames (frame_v2 twins: {id,type,data}, no payload key)
@@ -6165,7 +6201,31 @@ fn encode_event_frame(stored: &str, fmt: EventFormat) -> Option<String> {
     };
     Some(match fmt {
         EventFormat::Bare => json!({"id": id, "type": ty, "properties": props}).to_string(),
-        EventFormat::V2 => json!({"id": id, "type": ty, "data": data}).to_string(),
+        EventFormat::V2 => {
+            let mut frame = json!({"id": id, "type": ty, "data": data});
+            // v2 live events carry the durable envelope at the top level
+            // (`V2Event.durable`), exactly like the log replay. The plain v1
+            // frame carries these coordinates internally because the sync
+            // twin (which /api/event drops) is the only other copy.
+            if let Some(durable) = payload.get("durable") {
+                frame["durable"] = durable.clone();
+            }
+            // v2-only message metadata (the v1 event log stores the clean
+            // UserMessage; the live v2 frame carries the prompt echo).
+            // `MessageUpdated` declares an optional top-level `metadata`
+            // object; the user message copy is what Paseo matches so the two
+            // stay identical.
+            if let Some(metadata) = payload.get("metadata").filter(|v| v.is_object()) {
+                frame["metadata"] = metadata.clone();
+                if let Some(info) = frame
+                    .pointer_mut("/data/info")
+                    .and_then(Value::as_object_mut)
+                {
+                    info.insert("metadata".into(), metadata.clone());
+                }
+            }
+            frame.to_string()
+        }
         EventFormat::Global => unreachable!(),
     })
 }
@@ -7687,6 +7747,82 @@ mod event_envelope_unit {
         );
     }
 
+    /// The live durable frame must equal the log envelope: same id (`evt_{seq}`),
+    /// unversioned type, and the `{aggregateID,seq,version}` triple. v1 streams
+    /// must not see the v2-only fields.
+    #[test]
+    fn v2_durable_frame_matches_the_log_envelope_and_v1_stays_clean() {
+        let f = ocserve_core::event::durable_frame(
+            "/w",
+            "session.execution.started",
+            serde_json::json!({"sessionID": "ses_1"}),
+            7,
+            "ses_1",
+        );
+        let stored = f.to_string();
+        let v2: serde_json::Value =
+            serde_json::from_str(&encode_event_frame(&stored, EventFormat::V2).unwrap()).unwrap();
+        assert_eq!(v2["id"], "evt_7");
+        assert_eq!(v2["type"], "session.execution.started");
+        assert_eq!(
+            v2["durable"],
+            serde_json::json!({"aggregateID": "ses_1", "seq": 7, "version": 1})
+        );
+        assert_eq!(v2["data"], serde_json::json!({"sessionID": "ses_1"}));
+
+        let global: serde_json::Value =
+            serde_json::from_str(&encode_event_frame(&stored, EventFormat::Global).unwrap())
+                .unwrap();
+        assert!(global["payload"].get("durable").is_none());
+        assert_eq!(global["payload"]["id"], "evt_7");
+        let bare: serde_json::Value =
+            serde_json::from_str(&encode_event_frame(&stored, EventFormat::Bare).unwrap()).unwrap();
+        assert!(bare.get("durable").is_none());
+        assert!(bare.get("metadata").is_none());
+        // CONTROL: drop the payload.durable read in the V2 arm → the first
+        // assert is red; pass it through on Global → the strip assert is red.
+    }
+
+    /// v2 message metadata rides the live frame only (never the durable event
+    /// or the v1 streams), and reaches the user message object too.
+    #[test]
+    fn v2_message_metadata_rides_the_live_frame_only() {
+        let mut f = ocserve_core::event::durable_frame(
+            "/w",
+            "message.updated",
+            serde_json::json!({"sessionID": "ses_1", "info": {"id": "msg_1", "role": "user"}}),
+            8,
+            "ses_1",
+        );
+        f["payload"]["metadata"] = serde_json::json!({"paseoClientMessageId": "test-abc-123"});
+        let stored = f.to_string();
+        let v2: serde_json::Value =
+            serde_json::from_str(&encode_event_frame(&stored, EventFormat::V2).unwrap()).unwrap();
+        assert_eq!(
+            v2["metadata"],
+            serde_json::json!({"paseoClientMessageId": "test-abc-123"})
+        );
+        assert_eq!(
+            v2["data"]["info"]["metadata"],
+            serde_json::json!({"paseoClientMessageId": "test-abc-123"})
+        );
+
+        let global: serde_json::Value =
+            serde_json::from_str(&encode_event_frame(&stored, EventFormat::Global).unwrap())
+                .unwrap();
+        assert!(global["payload"].get("metadata").is_none());
+        assert!(
+            global["payload"]["properties"]["info"]
+                .get("metadata")
+                .is_none(),
+            "v1 event must not carry v2 message metadata: {global}"
+        );
+        let bare: serde_json::Value =
+            serde_json::from_str(&encode_event_frame(&stored, EventFormat::Bare).unwrap()).unwrap();
+        assert!(bare["properties"]["info"].get("metadata").is_none());
+        // CONTROL: serve the raw frame on Global → the metadata strip is red.
+    }
+
     #[test]
     fn v2_permission_event_projects_the_permission_request_shape() {
         let v1 = r#"{"directory":"/w","project":"global","payload":{"id":"evt_perm","type":"permission.asked","properties":{"id":"per_1","sessionID":"ses_1","permission":"bash","patterns":["echo *"],"always":["echo *"],"metadata":{"command":"echo hi"},"tool":{"messageID":"msg_1","callID":"call_1"}}}}"#;
@@ -7840,6 +7976,64 @@ mod execution_wire_unit {
             v["payload"]["properties"]["sessionID"], "ses_exec_wire",
             "frame={frame}"
         );
+    }
+
+    /// Live v2 execution frames must carry the SAME durable envelope as the
+    /// log replay: Paseo reads `event.durable.seq`, and the pre-fix frame had
+    /// no `durable` at all (the seq lived only in the sync twin, which
+    /// `/api/event` drops).
+    #[tokio::test]
+    async fn execution_live_frame_matches_the_durable_log_envelope() {
+        let st = AppState::new();
+        seed_session(&st, "ses_exec_logwire");
+        let mut rx = st.bus.subscribe();
+        if let Err(e) = emit_durable_http(
+            &st,
+            "ses_exec_logwire",
+            "session.execution.started",
+            json!({}),
+        ) {
+            panic!("emit: {} {}", e.name, e.message);
+        }
+        let plain = rx.recv().await.expect("plain frame");
+        let sync_twin = rx.recv().await.expect("sync twin");
+
+        // /api/event still drops the v1 sync twin.
+        assert!(encode_event_frame(&sync_twin, EventFormat::V2).is_none());
+
+        let conn = ocserve_store::pragma::open_reader(&st.db).unwrap();
+        let (seq, stored_type, payload): (i64, String, String) = conn
+            .query_row(
+                "SELECT seq, type, payload FROM event WHERE session_id='ses_exec_logwire' \
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let log_data: Value = serde_json::from_str(&payload).unwrap();
+
+        let live: Value =
+            serde_json::from_str(&encode_event_frame(&plain, EventFormat::V2).unwrap()).unwrap();
+        assert_eq!(live["id"], format!("evt_{seq}"));
+        assert_eq!(
+            live["type"],
+            ocserve_store::unversioned_event_type(&stored_type)
+        );
+        assert_eq!(
+            live["durable"],
+            json!({"aggregateID": "ses_exec_logwire", "seq": seq, "version": 1})
+        );
+        assert_eq!(live["data"], log_data, "live data must equal the log body");
+
+        let global: Value =
+            serde_json::from_str(&encode_event_frame(&plain, EventFormat::Global).unwrap())
+                .unwrap();
+        assert!(global["payload"].get("durable").is_none());
+        let bare: Value =
+            serde_json::from_str(&encode_event_frame(&plain, EventFormat::Bare).unwrap()).unwrap();
+        assert!(bare.get("durable").is_none());
+        // CONTROL: stop attaching `durable` in durable_frame → the live
+        // assertion is red; leave it on Global → the strip assertion is red.
     }
 
     /// The same choke serves global-aggregate events (`integration.wellknown`,
