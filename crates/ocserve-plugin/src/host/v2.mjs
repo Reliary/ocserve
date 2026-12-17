@@ -262,8 +262,27 @@ export function makeV2Context({
     permission: mergeDomain(registrar("permission"), "permission", fetchJson),
     shell: { ...registrar("shell") },
     // event.subscribe: the host pushes bus events to it (same delivery as v1).
+    // K-V2-EVENT-SUBSCRIBE: validation belongs at REGISTRATION. A real plugin
+    // (orca-opencode-status) calls `ctx.event.subscribe({ signal })`, upstream's
+    // async-iterator options form, which this shim does not bridge. Accepting
+    // it here stored a non-function in hooks.event and failed at EVERY bus
+    // event with `TypeError: cb is not a function` (a respawn-loop log flood).
+    // Fail at setup with the named divergence instead (D-V2-EVENT-SUBSCRIBE).
     event: {
-      subscribe: async (cb) => {
+      // Deliberately NOT async: validation must throw synchronously. Real
+      // plugins iterate the result with for-await without awaiting it first;
+      // an async rejection is then never awaited (the iterator check fails
+      // first), escapes as an unhandled rejection, and kills the host
+      // process under Bun/Node — trading the per-event spam for a respawn
+      // loop (observed live). A synchronous throw lands in the plugin's own
+      // catch; valid callbacks still return the registration (await-safe).
+      subscribe: (cb) => {
+        if (typeof cb !== "function") {
+          const shape = cb === null ? "null" : Array.isArray(cb) ? "array" : typeof cb;
+          throw new Error(
+            `D-V2-EVENT-SUBSCRIBE: ctx.event.subscribe requires a callback function, got ${shape} (the { signal } async-iterator form is not bridged)`,
+          );
+        }
         const list = (hooks.event ||= []);
         list.push(cb);
         return registration(list, cb);
