@@ -136,7 +136,9 @@ jobs:
           # fingerprint gate; 64,330,256 measured 2026-10-25; see
           # scripts/nightly.sh). Headroom is intentional: rolldown +
           # embedded UI + BoringSSL are the large static contributors.
-          MAX=70000000
+          # Re-baselined 2026-12-17: 72,264,440 measured with the rust-deps
+          # group (rolldown 1.5 / rusqlite 0.44 / boring 5.7); ceiling 74 MB.
+          MAX=74000000
           if [ "$SIZE" -gt "$MAX" ]; then
             echo "FAIL: binary $SIZE exceeds ceiling $MAX — re-baseline with provenance";
             exit 1
