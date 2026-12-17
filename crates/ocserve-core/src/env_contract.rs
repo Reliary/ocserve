@@ -378,9 +378,9 @@ pub const CONTRACT: &[Var] = &[
     op(
         "Cgroups and lifecycle",
         "OCSERVE_KIDS_MEMORY_MAX_MB",
-        "700",
+        "derived",
         "32-1048576",
-        "Aggregate memory cap for the kids/ cgroup.",
+        "Aggregate memory cap for the kids/ cgroup. Unset: the service's own `MemoryMax` less main's 256M `memory.low` and a 64M headroom (704M on the shipped 1024M unit), or 1/2 host memory when uncapped. Tools takes the remainder.",
     ),
     op(
         "Cgroups and lifecycle",

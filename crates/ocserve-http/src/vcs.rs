@@ -54,6 +54,15 @@ const GIT_SAFETY: &[&str] = &[
 /// `diff.external`.
 const DIFF_SAFETY: &[&str] = &["--no-ext-diff", "--no-textconv"];
 
+/// Every git invocation starts here, so the safety flags cannot be left off a
+/// call site. Containment: a vcs walk on a huge worktree is tool work, not
+/// server work.
+fn git_command(dir: &str) -> std::process::Command {
+    let mut cmd = ocserve_store::cgroup::command("git", "tools");
+    cmd.current_dir(dir).args(GIT_SAFETY);
+    cmd
+}
+
 /// `run_git` for a call that needs bytes on stdin (only `git apply`).
 ///
 /// Same `GIT_SAFETY` flags and the same deadline as `run_git`; the difference
@@ -145,11 +154,8 @@ const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn run_git(dir: &str, args: &[&str]) -> Option<(String, i32)> {
     // Containment: a vcs walk on a huge worktree is tool work, not server work.
-    let mut cmd = ocserve_store::cgroup::command("git", "tools");
-    cmd.current_dir(dir)
-        .args(GIT_SAFETY)
-        .args(args)
-        .stdin(std::process::Stdio::null());
+    let mut cmd = git_command(dir);
+    cmd.args(args).stdin(std::process::Stdio::null());
     let label = format!("git {}", args.first().copied().unwrap_or(""));
     let out = match ocserve_store::platform::run_with_deadline(cmd, GIT_DEADLINE, &label) {
         Ok(o) => o,
@@ -174,6 +180,209 @@ fn run_git(dir: &str, args: &[&str]) -> Option<(String, i32)> {
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     Some((text, out.status.code().unwrap_or(-1)))
+}
+
+/// Run a git command that changes the worktree list and report the outcome.
+///
+/// `run_git` cannot tell a killed process from a failed one: a process killed
+/// by a signal has no exit code, so it became `-1` and its stdout was reported
+/// as the error. Git writes its errors to stderr, so that stdout was empty or
+/// only progress lines. This keeps stderr, and names the signal when git was
+/// killed (the kernel OOM killer sends SIGKILL).
+fn run_git_checked(dir: &str, args: &[&str]) -> Result<(), String> {
+    // Same seam as `run_git`: cgroup containment, GIT_SAFETY (repo config
+    // cannot run hooks/monitors in a client-named directory) and the 30 s
+    // wall-clock cap that keeps a hostile/huge repo from starving the pool.
+    let mut cmd = git_command(dir);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    let verb = match args.first().copied() {
+        Some("worktree") => match args.get(1).copied() {
+            Some(sub) => format!("worktree {sub}"),
+            None => "worktree".to_string(),
+        },
+        Some(v) => v.to_string(),
+        None => "git".to_string(),
+    };
+    let label = format!("git {verb}");
+    let out = ocserve_store::platform::run_with_deadline(cmd, GIT_DEADLINE, &label)
+        .map_err(|e| format!("git failed to spawn: {e}"))?;
+    if !out.status.success() {
+        ocserve_metrics::labeled_counter("ocserve_vcs_git_errors_total", "op=\"worktree\"", 1);
+    }
+    git_result(&verb, &out.status, &out.stdout, &out.stderr)
+}
+
+#[cfg(unix)]
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn signal_of(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+/// Pure mapping from a finished git process to the `worktree` result.
+fn git_result(
+    verb: &str,
+    status: &std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<(), String> {
+    if status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(stderr).trim().to_string();
+    let out = String::from_utf8_lossy(stdout).trim().to_string();
+    let detail = if err.is_empty() { out } else { err };
+    match status.code() {
+        Some(code) if detail.is_empty() => Err(format!("git {verb} exited with status {code}")),
+        Some(_) => Err(detail),
+        None => {
+            let sig = signal_of(status).map_or_else(|| "?".to_string(), |s| s.to_string());
+            let said = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" git said: {detail}")
+            };
+            Err(format!(
+                "git {verb} was killed by signal {sig} before it finished. Inside a \
+                 memory-limited cgroup SIGKILL is usually the memory limit (see \
+                 kids/tools/memory.events).{said}"
+            ))
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod git_result_tests {
+    use super::git_result;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn success_is_ok() {
+        assert!(git_result("add", &ExitStatus::from_raw(0), b"", b"").is_ok());
+    }
+
+    #[test]
+    fn stderr_is_the_error_not_stdout() {
+        let st = ExitStatus::from_raw(128 << 8);
+        let e = git_result("add", &st, b"", b"fatal: '/x' already exists").unwrap_err();
+        assert_eq!(e, "fatal: '/x' already exists");
+    }
+
+    #[test]
+    fn plain_failure_without_output_names_the_status() {
+        let st = ExitStatus::from_raw(1 << 8);
+        let e = git_result("remove", &st, b"", b"").unwrap_err();
+        assert_eq!(e, "git remove exited with status 1");
+    }
+
+    #[test]
+    fn sigkill_is_reported_as_a_kill_not_an_empty_error() {
+        let st = ExitStatus::from_raw(9);
+        let e = git_result("add", &st, b"Updating files: 40%", b"").unwrap_err();
+        assert!(e.contains("killed by signal 9"), "{e}");
+        assert!(e.contains("memory"), "{e}");
+        assert!(e.contains("Updating files: 40%"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod worktree_git_safety_tests {
+    use super::*;
+
+    fn sh(cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// `worktree_add` / `worktree_remove` must neutralise repo config that a
+    /// client-named directory controls (`core.hooksPath`, `core.fsmonitor`).
+    /// Positive control per vector: bare git must run the hook, or the
+    /// fixture proves nothing.
+    #[test]
+    fn worktree_calls_carry_git_safety() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        assert!(sh(&dir, &["init", "-q", "."]).status.success());
+        sh(&dir, &["config", "user.email", "t@example.com"]);
+        sh(&dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        sh(&dir, &["add", "a.txt"]);
+        sh(&dir, &["commit", "-q", "-m", "init"]);
+
+        // ---- add: post-checkout via core.hooksPath ----
+        let hooks = dir.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let marker = dir.join("post-checkout");
+        let hook = hooks.join("post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        sh(&dir, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+        let wt_bare = dir.join("wt-bare");
+        let ctl = sh(
+            &dir,
+            &["worktree", "add", "--detach", wt_bare.to_str().unwrap()],
+        );
+        assert!(ctl.status.success(), "{ctl:?}");
+        assert!(
+            marker.exists(),
+            "fixture invalid: bare git did not run post-checkout through hooksPath"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        sh(
+            &dir,
+            &["worktree", "remove", "--force", wt_bare.to_str().unwrap()],
+        );
+
+        let wt = dir.join("wt");
+        let _ = worktree_add(dir.to_str().unwrap(), wt.to_str().unwrap(), None);
+        assert!(
+            !marker.exists(),
+            "post-checkout ran through worktree_add: core.hooksPath was not neutralised"
+        );
+
+        // ---- remove: core.fsmonitor ----
+        let fsm_marker = dir.join("fsm");
+        let fsm = dir.join("fsm.sh");
+        std::fs::write(
+            &fsm,
+            format!("#!/bin/sh\ntouch {}\necho '{{}}'\n", fsm_marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fsm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        sh(&dir, &["config", "core.fsmonitor", fsm.to_str().unwrap()]);
+        // positive control: bare conflict-triggering path? `worktree remove`
+        // itself may not invoke fsmonitor; `status --porcelain` does.
+        sh(&dir, &["status", "--porcelain"]);
+        assert!(
+            fsm_marker.exists(),
+            "fixture invalid: bare git did not run core.fsmonitor"
+        );
+        std::fs::remove_file(&fsm_marker).unwrap();
+        if wt.exists() {
+            let _ = worktree_remove(dir.to_str().unwrap(), wt.to_str().unwrap(), true);
+        }
+        assert!(
+            !fsm_marker.exists(),
+            "core.fsmonitor ran through worktree_remove: GIT_SAFETY missing"
+        );
+    }
 }
 
 /// `git status --porcelain=v1 -z --untracked-files=all --no-renames`.
@@ -425,11 +634,7 @@ pub fn worktree_add(dir: &str, path: &str, branch: Option<&str>) -> Result<Strin
     if let Some(b) = branch {
         args.push(b);
     }
-    match run_git(dir, &args) {
-        Some((_, 0)) => Ok(path.to_string()),
-        Some((t, _)) => Err(t.trim().to_string()),
-        None => Err("git failed to spawn".to_string()),
-    }
+    run_git_checked(dir, &args).map(|()| path.to_string())
 }
 
 /// Remove a worktree (`git worktree remove [--force] <dir>`).
@@ -443,11 +648,7 @@ pub fn worktree_remove(dir: &str, path: &str, force: bool) -> Result<(), String>
     }
     args.push("--");
     args.push(path);
-    match run_git(dir, &args) {
-        Some((_, 0)) => Ok(()),
-        Some((t, _)) => Err(t.trim().to_string()),
-        None => Err("git failed to spawn".to_string()),
-    }
+    run_git_checked(dir, &args)
 }
 
 pub fn status(dir: &str) -> Value {

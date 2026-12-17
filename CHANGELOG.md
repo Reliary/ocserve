@@ -165,6 +165,18 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   running `create_dir_all` on the raw string first (`K-CONTAINMENT`).
   Absolute targets outside the base, or containing `..`, are now refused as
   an escape before anything is created.
+- The kids/ memory budget follows the service's own limit instead of a fixed
+  700 MiB: unset `OCSERVE_KIDS_MEMORY_MAX_MB` gives the unit's `MemoryMax` less
+  main's 256M `memory.low` and a 64M headroom (1/2 host memory when uncapped),
+  and the tools leaf takes what the small classes leave. Raising the unit's
+  `MemoryMax` now raises the budget. On the shipped 1024M unit the kids budget
+  is 704M (`memory.high` 616M), so `kids.max + main.low + headroom` equals the
+  unit cap and the boot-log budget warning stays quiet. Tools stays at its
+  448M/640M floor, which overcommits the kids budget; that predates this change
+  (see `leaf_policy_for`). Set `OCSERVE_KIDS_MEMORY_MAX_MB=700` to pin the old
+  budget.
+- A git worktree command that is killed (SIGKILL from the cgroup OOM killer)
+  reports the signal and git's stderr. Before, it returned an empty error.
 - A v2 turn now closes the way upstream does, so a loop-guard ask or a dead
   process cannot leave a session looking busy. `session.execution.*` frames
   carry `sessionID` inside `data` (v2 clients filter on it and dropped the

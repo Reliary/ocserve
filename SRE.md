@@ -249,7 +249,8 @@ other than the async worker (thread identity recorded by a test-only seam).
      "first node/bun child" scan could hit the browser host after any
      respawn). Metrics: `ocserve_sidecar_recycle_total{reason="rss"}`.
   3. **L2 cgroup partition** (`partition.rs`): `mkdir main kids → move self
-     into main/ → +memory +pids +cpu → kids/memory.max=700M`, then four class
+     into main/ → +memory +pids +cpu → kids/memory.max=704M` (the unit less
+     main.low and headroom on the 1024M unit), then four class
      leaves (`kids/{plugin,mcp,tools,pty}`) each with `memory.oom.group=1`,
      `pids.max=1024` (kernel no-internal-process rule) and its own
      high/max + `cpu.weight` (plugin 288/320, mcp 160/192, tools 448/640,
@@ -321,7 +322,7 @@ other than the async worker (thread identity recorded by a test-only seam).
      | node | memory.low | memory.high | memory.max | cpu.weight |
      |---|---|---|---|---|
      | `main` (server) | 256M | `max` (disabled) | 768M | 500 |
-     | `kids/` aggregate | - | 640M | 700M | 100 |
+     | `kids/` aggregate | - | 616M | 704M | 100 |
      | `kids/plugin` | - | 288M | 320M | 100 |
      | `kids/mcp` | - | 160M | 192M | 100 |
      | `kids/tools` | - | 448M | 640M | 50 |
