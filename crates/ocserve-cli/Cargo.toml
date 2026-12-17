@@ -40,6 +40,9 @@ sha1 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"
+# Stub-sink test: the foreign-DB key must reach the provider request through
+# the same `Client` the prompt loop uses (#63 criterion 8).
+ocserve-llm.workspace = true
 
 # musl has no malloc_trim, and its allocator retained the freed catalog build
 # pages (measured 447 MB RSS vs 193 MB on glibc for the same boot). mimalloc

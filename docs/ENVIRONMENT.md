@@ -105,6 +105,7 @@ for the normal behaviour.
 | `OCSERVE_CONFIG_WATCH` | on | 0 disables | Config hot-reload poller. |
 | `OCSERVE_CONFIG_POLL_MS` | 2000 | milliseconds (min 100) | Config poll interval. |
 | `OCSERVE_LEGACY_SYNC` | on | 0 disables | Legacy opencode to ocserve delta bridge. |
+| `OCSERVE_OPENCODE_CREDENTIALS` | on | 0/false/off/no disable | Read active API keys from OpenCode 2.x's shared credential database (lowest-precedence auth source). |
 | `OCSERVE_LEGACY_DB` | ~/.local/share/opencode/opencode.db | a file path | Source database for the delta bridge. |
 | `OCSERVE_SNAPSHOT` | on | 0 disables | File snapshots for revert and session diff. |
 | `OCSERVE_REQ_LOG` | off | 1 enables | Log every request line. Loud, for debugging only. |
