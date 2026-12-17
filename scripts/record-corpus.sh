@@ -57,7 +57,7 @@ curl -fsS --max-time 5 -X POST -H 'content-type: application/json' \
   -d '{"title":"OpenCode replay seed"}' "http://127.0.0.1:$PORT/session" >/dev/null
 
 python3 - "$OUT" "$PORT" <<'PY'
-import json, sys, urllib.request
+import json, pathlib, sys, urllib.request
 out, port = sys.argv[1], sys.argv[2]
 base = f"http://127.0.0.1:{port}"
 
@@ -94,6 +94,14 @@ def keypaths(v, prefix="$", out=None):
         else:
             out.add(p)
     return out
+
+# The byte-golden health body (`tests/golden.rs`) used to be hand-recorded, so
+# a freeze bump left it naming the previous version and the wire gate went red
+# on a correct server (2026-12-08). Record it with the rest: the golden is
+# generated or it is stale.
+_health = urllib.request.urlopen(f"{base}/global/health", timeout=20).read()
+pathlib.Path(f"{out}/global_health.body").write_bytes(_health)
+print(f"recorded global_health: {len(_health)} bytes")
 
 man = json.load(open(f"{out}/manifest.json"))
 for name in sorted(RECORD):

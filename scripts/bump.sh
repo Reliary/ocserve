@@ -121,9 +121,14 @@ case "$LINE" in
     run scripts/acquire-freeze.sh "$VER"
 
     echo "=== step 2: re-vendor the v1 contract ==="
-    # --from-live reads $URL/doc from the NEW freeze (byte-identical to the
-    # tag's packages/sdk/openapi.json), which also proves the staged binary
-    # actually boots. Slot output (v1.json) either way.
+    # --from-live reads $URL/doc from the NEW freeze, which also proves the
+    # staged binary actually boots. NOTE (2026-12-08): /doc is NOT byte-identical
+    # to the tag's packages/sdk/openapi.json — the served document omits the
+    # SDK's generated `x-codeSamples` decoration (1.19.6: 479,667 B served vs
+    # 1,063,359 B in the tag; same 162 paths / 188 ops / 472 schemas once the
+    # decoration is removed). We vendor the SERVED document because that is the
+    # contract this server actually serves and is compared against. Slot
+    # output (v1.json) either way.
     BOOT_PORT="${BUMP_FREEZE_PORT:-4951}"
     if [ "$DRY" = 0 ] && [ -x bench/parity/vendor/opencode ]; then
       BOOT_HOME="$(mktemp -d "$SCRATCH/home.XXXXXX")"

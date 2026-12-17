@@ -86,8 +86,8 @@ Workspace crates (rust ≥1.86, edition 2024; release profile per `SRE.md §5`):
 
 | Artifact | Freeze | Verification |
 |---|---|---|
-| Upstream server | opencode **1.19.5** (moved 2026-11-04 from 1.18.31; contract byte-identical apart from two schema descriptions, `timeoutFetch` refactor, and prompt-file churn) | `/global/health` → `{"healthy":true,"version":"1.19.5"}` (probed live) |
-| TUI | same Homebrew 1.19.5 | attach against ocserve in CI |
+| Upstream server | opencode **1.19.6** (moved 2026-12-08 from 1.19.5; the contract is structurally identical — 162 paths / 188 ops / 472 schemas — and the tag's `packages/sdk/openapi.json` is byte-identical to 1.19.5; the served `/doc` omits the SDK's `x-codeSamples` decoration) | `/global/health` → `{"healthy":true,"version":"1.19.6"}` (probed live) |
+| TUI | same Homebrew 1.19.6 | attach against ocserve in CI |
 | oc-remote | commit `bb43e7b` (v1.9.0 tree) | instrumented build in CI |
 | Wire surface | 162 paths in v1 tree `packages/sdk/openapi.json` ∩ 74 oc-remote calls; TUI-only `/tui/*` hit-set **captured** behind proxy at M1 (not assumed) | mechanical diff report |
 | SSE wire | raw bytes + headers: **no `id:`, no `retry:`**, `server.connected` then 10 s JSON `server.heartbeat` (first tick dropped), exact header set (`Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, `X-Content-Type-Options: nosniff`), `server.instance.disposed` on teardown | byte-golden capture |
@@ -208,7 +208,7 @@ tool-output compression before compaction; durable event log + checkpoints for r
 **Adoption posture on major upstream lines (recorded 2026-10-03, evidence below):**
 
 - **v1 freeze remains the contract.** `PLAN.md §3` wire/API/plugin surfaces are pinned to
-  1.19.5; upstream v1 releases are watched nightly by **`scripts/drift-watch.sh`** — since
+  1.19.6; upstream v1 releases are watched nightly by **`scripts/drift-watch.sh`** — since
   2026-11-03 a version probe only (npm `opencode-ai` latest vs the `FREEZE_VERSION`
   constant read from source; the old dual-arm corpus replay is retired, see §6);
   behavioral drift of a candidate release is caught by `bump.sh`'s battery A/B at
@@ -688,6 +688,6 @@ the client probes for MiMoCode extensions; vanilla opencode also 404s, so our
 | **D-V2-FLAG-TOOLS** | — | **named divergence** — v2 gates `todowrite`, artifact and schedule tools behind release flags (off in the release channel; the default capture therefore has no `todowrite`). ocserve keeps its v1 `todowrite` executable but, under v2, advertises the release default (no todowrite). Setting `OPENCODE_FLAGS=all` in v2 does not add the artifact/schedule/opencode namespaces (they are `D-V2-CODEMODE` territory). |
 | **D-V2-BACKGROUND-SHELL** | — | **named divergence** — v2 `shell` accepts `background: true` and notifies the session when the job finishes. ocserve runs tools inline (D-BACKGROUND-NOOP), so a background request fails loudly and the model is told to run it in the foreground; `workdir` is supported. |
 | **D-V2-SUBAGENT-MODEL** | — | **named divergence** — v2 `subagent` accepts a `model` override. The child runs the configured subagent's own model (the shared executor's contract); the field is ignored rather than silently resending a different model than the client displays. |
-| **D-V2-CONFIG** | — | **implemented** — config discovery is the v2 one: global `opencode.json` + `opencode.jsonc` (JSONC wins), project tree `.opencode/opencode.json(c)` from root to cwd, and normalization of `providers`/`agents`/`commands`/`permissions`/`mcp.servers`/object-`model`/`experimental.subagent_depth`. `PATCH /config` writes an existing `.jsonc` (a fresh `.json` beside it would be shadowed). Still not read: `references`, `skills` URL sources, `.claude`/`.agents` skill compatibility directories, `policies` (named gaps, not silent). |
+| **D-V2-CONFIG** | — | **implemented** — config discovery is the v2 one: global `opencode.json` + `opencode.jsonc` (JSONC wins), project tree `.opencode/opencode.json(c)` from the git worktree root (or the filesystem root outside a repo) to cwd, plus `~/.opencode` as a directory source, and normalization of `providers`/`agents`/`commands`/`permissions`/`mcp.servers`/object-`model`/`experimental.subagent_depth`. `PATCH /config` writes an existing `.jsonc` (a fresh `.json` beside it would be shadowed). Still not read: `references`, `skills` URL sources, `.claude`/`.agents` skill compatibility directories, `policies` (named gaps, not silent). |
 | **D-V2-WEBSEARCH-KEY** | — | **named divergence** — the v2 `websearch` tool reads its backend key from `TAVILY_API_KEY`/`EXA_API_KEY` or the legacy `auth.json`; the stored credential table (the `/api/websearch` path) is not consulted by the tool executor. No key → the tool is not advertised, matching upstream's provider-required state. |
 | **D-V2-CONFIG-WRITE-COMMENTS** | — | **named divergence** — `PATCH /config` targets an existing `opencode.jsonc` (correct precedence) but rewrites it as plain JSON, so `//`/`/* */` comments in that file are not preserved. Upstream applies text edits that keep them. The values are correct; only comments are lost. A comment-preserving writer needs a JSONC AST and is not in this change. |

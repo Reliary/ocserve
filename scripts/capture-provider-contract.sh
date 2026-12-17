@@ -27,7 +27,8 @@ SINKPID=$!
 sleep 1
 
 mkdir -p "$TMP/home/.config/opencode" "$TMP/home/.local/share/opencode" \
-         "$TMP/home/.local/state/opencode" "$TMP/home/.cache/opencode"
+         "$TMP/home/.local/state/opencode" "$TMP/home/.cache/opencode" \
+         "$TMP/home/.cache"
 cat > "$TMP/home/.config/opencode/opencode.json" <<JSON
 {"\$schema":"https://opencode.ai/config.json","model":"stub/stub-1",
  "provider":{"stub":{"name":"Capture","npm":"@ai-sdk/openai-compatible",
@@ -38,7 +39,14 @@ JSON
 printf '{"stub":{"type":"api","key":"capture-key"}}' > "$TMP/home/.local/share/opencode/auth.json"
 cp "$HOME/.cache/opencode/models.json" "$TMP/home/.cache/opencode/models.json" 2>/dev/null || true
 
-setsid env HOME="$TMP/home" OPENCODE_DISABLE_MODELS_FETCH=1 \
+# `XDG_CACHE_HOME` is pinned INTO the fixture: the 2026-12-08 bump captured
+# this host's shell temp dir (/var/tmp/opencode vs the default /tmp/opencode)
+# because the freeze read the ambient cache/config, so the vendored description
+# encoded an environment detail. A hermetic HOME+XDG makes the capture
+# reproducible on any machine.
+setsid env HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/home/.config" \
+  XDG_DATA_HOME="$TMP/home/.local/share" XDG_CACHE_HOME="$TMP/home/.cache" \
+  TMPDIR=/tmp OPENCODE_DISABLE_MODELS_FETCH=1 \
   "$VENDOR" serve --port "$PORT" --hostname 127.0.0.1 >"$TMP/freeze.log" 2>&1 &
 FPID=$!
 for _ in $(seq 1 40); do sleep 0.5; curl -s "http://127.0.0.1:$PORT/global/health" >/dev/null 2>&1 && break; done

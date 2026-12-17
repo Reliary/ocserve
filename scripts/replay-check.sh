@@ -17,19 +17,25 @@ set -euo pipefail
 # machine-dependent (caught on CI 2026-11-11: the runner exports
 # XDG_CONFIG_HOME). Pin both to their fixture roots for every child.
 export OPENCODE_CONFIG_DIR="" XDG_CONFIG_HOME=""
-cd "$(dirname "$0")/.."
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
 
 # Position-independent corpus: the binary's default is compile-time baked
 # (CARGO_MANIFEST_DIR), so a moved/renamed checkout breaks replay with a
 # bare "read manifest.json". The gate always names its corpus explicitly.
-export OCSERVE_CORPUS="${OCSERVE_CORPUS:-$PWD/testdata/golden}"
+export OCSERVE_CORPUS="${OCSERVE_CORPUS:-$ROOT/testdata/golden}"
 
 PORT="${OCSERVE_CHECK_PORT:-4919}"
 BIN="${OCSERVE_BIN:-target/debug/ocserve}"
 SELF_TEST=0
 [ "${1:-}" = "--self-test" ] && SELF_TEST=1
 
+# Absolute paths for the neutral-cwd launch below (the gate must work from any
+# directory).
 [ -x "$BIN" ] || { echo "replay-check: $BIN missing (cargo build -p ocserve)" >&2; exit 2; }
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+FIXTURE="$ROOT/testdata/fixture"
+CORPUS="$ROOT/testdata/golden"
 
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/ocserve-replay-check.XXXXXX")"
 CORPUS_COPY=""
@@ -59,11 +65,22 @@ pkill -f "/tmp/ocserve-repl" 2>/dev/null || true
 # recorded by scripts/record-corpus.sh) is the one the corpus was recorded
 # under, so the gate means the same thing everywhere and on CI.
 FH="$DATA/fixture-home"
-cp -r "$PWD/testdata/fixture" "$FH"
+cp -r "$FIXTURE" "$FH"
 
-setsid env HOME="$FH" OCSERVE_DATA_DIR="$DATA" OCSERVE_LEGACY_SYNC=0 \
-  OPENCODE_DISABLE_MODELS_FETCH=1 "$BIN" serve \
-  --port "$PORT" >/dev/null 2>&1 &
+# CWD must be neutral so the gate is position-independent. Upstream bounds the
+# project config walk at the git worktree root (`ConfigPaths.files(...,
+# stop: worktree)`) and reads `$HOME/.opencode` as a directory source; ocserve
+# matches that since the 2026-12-08 pair-check fix. Launching from a checkout
+# would still pick up that checkout's own `opencode.json`/`.opencode/` (and any
+# `$HOME/.opencode` above the fixture if HOME were ambient), so run from the
+# fixture HOME — a temp dir carrying no project config — and keep every repo
+# path absolute above.
+(
+  cd "$FH"
+  exec setsid env HOME="$FH" OCSERVE_DATA_DIR="$DATA" OCSERVE_LEGACY_SYNC=0 \
+    OPENCODE_DISABLE_MODELS_FETCH=1 "$BIN" serve \
+    --port "$PORT"
+) >/dev/null 2>&1 &
 PID=$!
 
 ready() {
@@ -119,7 +136,7 @@ if [ "$SELF_TEST" = "1" ]; then
   fi
   echo "== self-test: sabotaged corpus must FAIL =="
   CORPUS_COPY="$(mktemp -d "${TMPDIR:-/tmp}/ocserve-corpus.XXXXXX")"
-  cp -r testdata/golden/. "$CORPUS_COPY/"
+  cp -r "$CORPUS/." "$CORPUS_COPY/"
   # corrupt a byte-mode body (global_health is recorded byte-exact)
   printf 'CORRUPTED' >> "$CORPUS_COPY/global_health.body"
   rc=0; run_replay "$CORPUS_COPY" >/dev/null || rc=$?

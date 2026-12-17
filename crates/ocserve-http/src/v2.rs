@@ -960,6 +960,12 @@ pub async fn config_list(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         .iter()
         .map(|name| config_dir.join(name))
         .collect();
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let h = std::path::PathBuf::from(home);
+        for name in ["opencode.json", "opencode.jsonc"] {
+            paths.push(h.join(".opencode").join(name));
+        }
+    }
     let project_off = matches!(
         std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG")
             .unwrap_or_default()
@@ -991,12 +997,28 @@ pub async fn config_list(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     Json(Value::Array(out))
 }
 
-/// Project config candidates from the filesystem root down to `cwd`
-/// (`opencode.json(c)` plus `.opencode/opencode.json(c)` per directory),
-/// mirroring the loader's discovery order.
+/// Project config candidates from the git worktree root (or the filesystem
+/// root outside a repo) down to `cwd` (`opencode.json(c)` plus
+/// `.opencode/opencode.json(c)` per directory), mirroring the loader's
+/// discovery order — including its `stop: worktree` bound.
 fn project_config_paths(cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
     let start = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let mut dirs: Vec<std::path::PathBuf> = start.ancestors().map(|p| p.to_path_buf()).collect();
+    let stop = start
+        .to_str()
+        .and_then(ocserve_core::snapshot::git_toplevel)
+        .map(std::path::PathBuf::from)
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let mut dirs: Vec<std::path::PathBuf> = match &stop {
+        Some(root) => start
+            .ancestors()
+            .take_while(|d| d.starts_with(root))
+            .map(std::path::Path::to_path_buf)
+            .collect(),
+        None => start
+            .ancestors()
+            .map(std::path::Path::to_path_buf)
+            .collect(),
+    };
     dirs.reverse();
     let mut out = Vec::new();
     for dir in dirs {

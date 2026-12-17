@@ -159,6 +159,10 @@ def selftest() -> int:
         # the copy small, so plant them explicitly. Without this every plant
         # below would "pass" on a pin error instead of on the defect it names
         # (the copy would be flagged even when restored).
+        # v1 skips any source file, so the pin must be planted too. It is listed
+        # here explicitly: the selftest used to "pass" its planted defects only
+        # because the pin check failed first (restored tree flagged), which hid
+        # whether the defect checks themselves bite.
         for rel in ("crates/ocserve-llm/src/lib.rs", "crates/ocserve-core/src/spec.rs"):
             dst = tmp / rel
             dst.parent.mkdir(parents=True, exist_ok=True)

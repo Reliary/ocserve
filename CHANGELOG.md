@@ -1,8 +1,44 @@
 # Changelog
 
 All notable changes to ocserve. The wire contract targets the frozen opencode
-1.19.5 release and the v2 surface the 2.2.5 client; anything that differs is a
+1.19.6 release and the v2 surface the 2.2.5 client; anything that differs is a
 named `D-*` row in the ledger at `PLAN.md` section 18.
+
+## Unreleased
+
+### Fixed
+- The differential-replay gate was position-dependent: it booted the server
+  from the checkout, so the checkout's own project config (and any
+  `$HOME/.opencode` above an ambient HOME) merged into the served config and
+  changed `/config` and `/api/agent`. The gate now launches the server from the
+  neutral fixture HOME and resolves every repo path from the script's own
+  directory; `--self-test` still bites.
+- Config discovery no longer walks above the git worktree root. Upstream
+  bounds the project config walk with `stop: worktree` and reads
+  `$HOME/.opencode` as a directory source; ocserve walked to the filesystem
+  root, so a developer's `~/.opencode/opencode.json` injected its plugin and
+  permission rules into every project (found by `pair-check`).
+- `/config` no longer serves the internal `permissions` rules array that
+  normalization derives from legacy `tools`/`permission`. The v1 `Config`
+  schema is closed and freeze rejects the v2 key outright, so a plain v1
+  config violated the contract on `/config` and `/global/config`.
+- `scripts/remote-build.sh --pull PATH` consumed every following argument and
+  swallowed the cargo verb, so the flag had never worked. It now takes exactly
+  one path (repeat the flag for more).
+
+### Changed
+- The v1 wire contract now tracks freeze **1.19.6**. The contract is
+  structurally unchanged (162 paths, 188 operations, 472 schemas, identical
+  sets); the vendored document is the one the freeze serves at `/doc`, which
+  omits the SDK's generated `x-codeSamples` decoration (the tag's
+  `packages/sdk/openapi.json` is byte-identical to 1.19.5). The release is
+  adopted so the server reports and tests against the current freeze. Four
+  pipeline defects that only a real bump could expose are fixed:
+  prompt extraction asked for a tag without its `v` prefix and *deleted* the
+  vendored assets on the resulting 404 (the build stayed green with no system
+  prompt); the provider capture baked the build host's temp directory into the
+  vendored bash description; the `/global/health` byte-golden was hand-recorded
+  and still named the previous version; and the pinned v1 web-UI pack was stale.
 
 ## 0.7.6 - 2026-11-27
 

@@ -36,8 +36,18 @@ fetch_file() { # $1 = repo path, $2 = output
   if [ -n "$TAG_REF" ]; then
     git -C "$UPSTREAM" show "$TAG_REF:$1" > "$2"
   else
-    curl -fsS --max-time 30 \
-      "https://raw.githubusercontent.com/sst/opencode/$TAG/$1" > "$2"
+    # The tag is `v1.19.6`, not `1.19.6`: the 1.19.6 bump silently skipped
+    # EVERY prompt file (404s swallowed by `2>/dev/null`) and left `rm -f` to
+    # delete the vendored copies, so the workspace still built while shipping
+    # no system prompt. Try the `v`-prefixed ref first, then the bare one, and
+    # let the caller's count decide whether the extraction actually worked.
+    if curl -fsS --max-time 30 \
+        "https://raw.githubusercontent.com/sst/opencode/v$TAG/$1" > "$2" 2>/dev/null; then
+      :
+    else
+      curl -fsS --max-time 30 \
+        "https://raw.githubusercontent.com/sst/opencode/$TAG/$1" > "$2"
+    fi
   fi
 }
 if [ -z "$TAG_REF" ]; then
@@ -52,7 +62,6 @@ for f in default anthropic beast gemini gpt gpt-astra kimi meta codex trinity; d
     n=$((n+1))
   else
     echo "  (skip $f: not in $TAG)" >&2
-    rm -f "$OUT/$f.txt"
   fi
 done
 
@@ -68,7 +77,7 @@ for f in edit read write glob grep question todowrite webfetch websearch task sk
   if fetch_file "$src" "$TOUT/$f.txt" 2>/dev/null; then
     tn=$((tn+1))
   else
-    rm -f "$TOUT/$f.txt"
+    echo "  (skip tool/$f: not in $TAG)" >&2
   fi
 done
 
