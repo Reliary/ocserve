@@ -394,6 +394,7 @@ fn bundle(entry: &Path) -> Result<String> {
                         map: None,
                         side_effects: None,
                         module_type: Some(rolldown_common::ModuleType::Js),
+                        declared_module_size: None,
                     }))
                 } else {
                     Ok(None)
