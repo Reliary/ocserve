@@ -31,6 +31,12 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   null) and survives a `chat.message` hook that replaces the message. The v1
   REST/event shapes still omit the v2-only field.
 
+- `POST /api/worktree` now creates the branch named by `branch` when it is not
+  an existing ref, and checks an existing ref out detached as before. The
+  remote task dispatcher sends a fresh `ai/agent/<id>` name; treating it as an
+  existing ref made git fail with `invalid reference`. Git's own message
+  (stderr) is now returned on failure instead of an empty string, for create
+  and remove. A malformed branch name is refused with `invalid branch name`.
 - The differential-replay gate was position-dependent: it booted the server
   from the checkout, so the checkout's own project config (and any
   `$HOME/.opencode` above an ambient HOME) merged into the served config and

@@ -626,14 +626,41 @@ pub fn worktree_add(dir: &str, path: &str, branch: Option<&str>) -> Result<Strin
         return Err("invalid branch name".to_string());
     }
     let mut args = vec!["worktree", "add"];
-    if branch.is_some() {
-        args.push("--detach");
-    }
-    args.push("--");
-    args.push(path);
     if let Some(b) = branch {
-        args.push(b);
+        // `branch` names a ref that exists (check it out detached, as before)
+        // or a branch to create at HEAD. Clients such as the remote task
+        // dispatcher send a fresh `ai/agent/<id>` name and expect the server
+        // to create it; treating it as an existing ref made git fail with
+        // `invalid reference`.
+        let verify = format!("{b}^{{commit}}");
+        let exists = matches!(
+            run_git(dir, &["rev-parse", "--verify", "--quiet", &verify]),
+            Some((_, 0))
+        );
+        if exists {
+            args.push("--detach");
+        } else {
+            if !matches!(
+                run_git(dir, &["check-ref-format", "--branch", b]),
+                Some((_, 0))
+            ) {
+                return Err(format!("invalid branch name: {b}"));
+            }
+            args.push("-b");
+            args.push(b);
+        }
+        args.push("--");
+        args.push(path);
+        if exists {
+            args.push(b);
+        }
+    } else {
+        args.push("--");
+        args.push(path);
     }
+    // `run_git_checked` keeps GIT_SAFETY + the 30 s deadline and reports
+    // stderr with the verb named (PR #105), so branch create/remove failures
+    // reach the client with git's own message.
     run_git_checked(dir, &args).map(|()| path.to_string())
 }
 
