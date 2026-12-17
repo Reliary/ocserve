@@ -1372,6 +1372,17 @@ impl Runtime {
     /// Auth + the model catalog are re-read — the same cost as a normal
     /// reload, and it keeps ONE derivation path for both.
     pub fn from_config(data_dir: &std::path::Path, config: Value) -> Result<Self> {
+        Self::from_config_with_foreign_db(data_dir, config, None)
+    }
+
+    /// Test seam: an explicit foreign credential DB path (None = the real
+    /// `$XDG_DATA_HOME/opencode/opencode.db`), so a unit test can never read
+    /// the developer's live OpenCode database.
+    fn from_config_with_foreign_db(
+        data_dir: &std::path::Path,
+        config: Value,
+        foreign_db: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let mut catalog_cfg = config.clone();
         crate::config_compat::normalize(&mut catalog_cfg);
         let auth = load_auth(data_dir)?;
@@ -1381,11 +1392,16 @@ impl Runtime {
             &auth,
             data_dir,
         );
-        let home = std::env::var("HOME").unwrap_or_default();
-        let opencode_credentials = read_opencode_credentials(
-            &opencode_auth_db_path(Path::new(&home)),
-            foreign_credentials_enabled(std::env::var("OCSERVE_OPENCODE_CREDENTIALS").ok()),
-        );
+        let opencode_credentials = match foreign_db {
+            Some(db) => read_opencode_credentials(db, false),
+            None => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                read_opencode_credentials(
+                    &opencode_auth_db_path(Path::new(&home)),
+                    foreign_credentials_enabled(std::env::var("OCSERVE_OPENCODE_CREDENTIALS").ok()),
+                )
+            }
+        };
         Self::from_parts_with_opencode_credentials(
             data_dir,
             config,
@@ -3546,6 +3562,80 @@ mod provider_key_tests {
         );
     }
 
+    /// #63 criterion 8: a key that exists ONLY in the foreign OpenCode DB must
+    /// reach a real provider request (stub sink on loopback). Builds the
+    /// registry from a Runtime with the foreign map, then drives the same
+    /// `Client` the prompt loop constructs and asserts the bearer on the wire.
+    #[tokio::test]
+    async fn foreign_key_reaches_the_provider_request() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut got = String::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if got.contains("\r\n\r\n") || n == 0 {
+                        break;
+                    }
+                }
+                let _ = tx.send(got);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({
+            "provider": {"fakeprov": {
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {"baseURL": format!("http://{addr}/v1")},
+                "models": {"m1": {"name": "M1"}}
+            }}
+        });
+        let foreign: std::collections::BTreeMap<String, String> = [(
+            "fakeprov".to_string(),
+            "foreign-only-key-from-db".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let rt = Runtime::from_parts_with_opencode_credentials(
+            dir.path(),
+            cfg,
+            json!({}),
+            json!({}),
+            foreign,
+        )
+        .unwrap();
+        let reg = rt.llm_registry().unwrap();
+        let (base, key) = reg
+            .endpoints
+            .get("fakeprov")
+            .expect("foreign-only provider gets an endpoint")
+            .clone();
+        assert_eq!(key, "foreign-only-key-from-db");
+        let client = ocserve_llm::Client::new(base, key);
+        let _ = client
+            .chat_stream(
+                "m1",
+                &[ocserve_llm::ChatMessage::text("user", "hi")],
+                &ocserve_llm::ChatOpts::default(),
+                None,
+                None,
+            )
+            .await;
+        let req = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("provider request captured")
+            .unwrap();
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            lower.contains("authorization: bearer foreign-only-key-from-db"),
+            "foreign DB key must be the provider request bearer:\n{req}"
+        );
+    }
+
     /// Kill switch suppresses the foreign read itself, not just parsing:
     /// with enabled=false the DB is never consulted.
     #[test]
@@ -3583,30 +3673,18 @@ mod provider_key_tests {
     /// read entirely (pure helper so parallel tests cannot race on env).
     #[test]
     fn foreign_credentials_kill_switch_parses() {
-        assert!(!foreign_credentials_enabled(
-            Some("0").map(ToOwned::to_owned)
-        ));
-        assert!(!foreign_credentials_enabled(
-            Some("false").map(ToOwned::to_owned)
-        ));
-        assert!(!foreign_credentials_enabled(
-            Some("off").map(ToOwned::to_owned)
-        ));
-        assert!(!foreign_credentials_enabled(
-            Some("no").map(ToOwned::to_owned)
-        ));
-        assert!(!foreign_credentials_enabled(
-            Some(" 0 ").map(ToOwned::to_owned)
-        ));
-        assert!(!foreign_credentials_enabled(
-            Some(" false ").map(ToOwned::to_owned)
-        ));
-        assert!(foreign_credentials_enabled(
-            Some("1").map(ToOwned::to_owned)
-        ));
-        assert!(foreign_credentials_enabled(
-            Some("yes").map(ToOwned::to_owned)
-        ));
+        for off in ["0", "false", "off", "no", " 0 ", " false "] {
+            assert!(
+                !foreign_credentials_enabled(Some(off.to_string())),
+                "{off:?} must disable the foreign read"
+            );
+        }
+        for on in ["1", "yes", " true "] {
+            assert!(
+                foreign_credentials_enabled(Some(on.to_string())),
+                "{on:?} must keep the foreign read on"
+            );
+        }
         assert!(foreign_credentials_enabled(None));
     }
 
@@ -3710,7 +3788,8 @@ mod config_hook_tests {
             "plugin_origins": [{"spec": "x", "source": "/var/tmp/opencode/.config/opencode", "scope": "global"}],
             "model": "p/m",
         });
-        let rt = Runtime::from_config(&dir, raw).expect("derive");
+        let rt = Runtime::from_config_with_foreign_db(&dir, raw, Some(&dir.join("no.db")))
+            .expect("derive");
         assert!(
             rt.config.get("plugin_origins").is_none(),
             "hook-only key leaked into the served payload: {}",

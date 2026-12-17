@@ -563,9 +563,14 @@ pub async fn watch_loop(st: Arc<AppState>, opts: WatchOpts) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        if changed(&st)
-            && let Err(e) = reconcile(&st).await
-        {
+        // The watch check reads every watched file AND (when the foreign-DB
+        // source is on) opens the shared SQLite DB on a short blocked-open
+        // path; keep both off the tokio worker pool (the F1 convoy class).
+        let st_probe = st.clone();
+        let dirty = tokio::task::spawn_blocking(move || changed(&st_probe))
+            .await
+            .unwrap_or(false);
+        if dirty && let Err(e) = reconcile(&st).await {
             tracing::warn!("config hot-reload failed (will retry next tick): {e:#}");
         }
         // Hot plugin pickup runs HERE, not on the request path: a launcher
