@@ -619,7 +619,7 @@ fn zen_http() -> &'static ZenHttp {
 /// needs it (the zen UA embeds the opencode version), so the constant lives
 /// here and `ocserve-http` re-exports it — one truth, no third copy. A bump
 /// edits this line and `crates/ocserve-core/src/spec.rs` (the v2 pin).
-pub const FREEZE_VERSION: &str = "1.19.5";
+pub const FREEZE_VERSION: &str = "1.19.6";
 
 /// Free-tier zen gate (bench/zen-probe/FINDINGS: probes P5 vs P7 — the
 /// composite UA is load-bearing; the client/project/request headers are not).

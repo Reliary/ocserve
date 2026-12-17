@@ -70,16 +70,45 @@ pub fn global_config_paths(dir: &Path) -> [PathBuf; 2] {
     [dir.join(GLOBAL_NAMES[0]), dir.join(GLOBAL_NAMES[1])]
 }
 
-/// Project config files from the filesystem root down to `cwd`, so a nearer
-/// directory wins when layers are merged in order. Upstream also reads
-/// `.opencode/` inside each directory; that directory ranks above the plain
-/// files (`discovery.ts`: candidates are walked reversed and `.opencode` lands
-/// between `.agents` and the file names).
+/// Git worktree root for `dir` (canonicalized), or `None` outside a repo.
+/// Upstream bounds the project config walk with `stop: ctx.worktree`; walking
+/// past the worktree root picks up unrelated config above the repo
+/// (2026-12-08: a developer's `~/.opencode/opencode.json` injected a plugin
+/// and permission rules into every project and failed pair-check).
+fn git_worktree_root(dir: &Path) -> Option<PathBuf> {
+    let s = dir.to_str()?;
+    let raw = ocserve_core::snapshot::git_toplevel(s)?;
+    let p = PathBuf::from(raw);
+    Some(std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// Project config files from the worktree root (or the filesystem root
+/// outside a git repo) down to `cwd`, so a nearer directory wins when layers
+/// are merged in order. Upstream also reads `.opencode/` inside the walk and,
+/// as a directory source, `$HOME/.opencode` even when `cwd` is outside home;
+/// the per-directory `.opencode/` ranks above the plain files there
+/// (`discovery.ts`: candidates are walked reversed).
 pub fn project_config_paths(cwd: &Path) -> Vec<PathBuf> {
     let start = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let mut dirs: Vec<PathBuf> = start.ancestors().map(Path::to_path_buf).collect();
-    dirs.reverse(); // root → cwd
+    let stop = git_worktree_root(&start);
+    let mut dirs: Vec<PathBuf> = match &stop {
+        Some(root) => start
+            .ancestors()
+            .take_while(|d| d.starts_with(root))
+            .map(Path::to_path_buf)
+            .collect(),
+        None => start.ancestors().map(Path::to_path_buf).collect(),
+    };
+    dirs.reverse(); // worktree root → cwd
     let mut out = Vec::new();
+    // `$HOME/.opencode/opencode.json(c)` is a directory source upstream reads
+    // regardless of where `cwd` sits (ConfigPaths.directories).
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let h = PathBuf::from(home);
+        for name in GLOBAL_NAMES {
+            out.push(h.join(".opencode").join(name));
+        }
+    }
     for dir in dirs {
         for name in GLOBAL_NAMES {
             out.push(dir.join(name));
@@ -88,6 +117,8 @@ pub fn project_config_paths(cwd: &Path) -> Vec<PathBuf> {
             out.push(dir.join(".opencode").join(name));
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
     out
 }
 
@@ -583,5 +614,41 @@ mod tests {
         let mut cfg = json!({"experimental": {"subagent_depth": 3}});
         normalize(&mut cfg);
         assert_eq!(cfg["subagent_depth"], 3);
+    }
+
+    #[test]
+    fn project_paths_stop_at_git_worktree_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_c = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = tmp_c.join("repo");
+        let nested = repo.join("sub/dir");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ok = ocserve_store::cgroup::command("git", "tools")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git init failed");
+        let paths = project_config_paths(&nested);
+        assert!(
+            paths.contains(&repo.join("opencode.json")),
+            "worktree-root config must be read: {paths:?}"
+        );
+        assert!(
+            paths.contains(&nested.join("opencode.json")),
+            "cwd config must be read: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&tmp_c.join("opencode.json")),
+            "config ABOVE the git worktree root must not be read: {paths:?}"
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.starts_with(&tmp_c) && !p.starts_with(&repo)),
+            "walk escaped the worktree root: {paths:?}"
+        );
     }
 }

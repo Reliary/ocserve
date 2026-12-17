@@ -145,9 +145,14 @@ elif [ "${2:-}" = "--from-live" ]; then
     exit 2
   fi
   echo "fetching ${URL}/doc (verified ${LIVE_VER}) -> ${OUT}"
-  # VERBATIM, no json.tool: /doc's contract is byte parity with the tag's
-  # packages/sdk/openapi.json. Pretty-printing here silently changed the
-  # served bytes (2026-11-04 first real v1 bump: 1 line -> 42k lines).
+  # VERBATIM, no json.tool: /doc is the contract THIS server serves, so
+  # vendoring its bytes gives /doc parity with the freeze. Pretty-printing here
+  # silently changed the served bytes (2026-11-04 first real v1 bump: 1 line
+  # -> 42k lines). NOTE (2026-12-08): /doc is NOT the tag file — it omits the
+  # SDK's generated `x-codeSamples` decoration (1.19.6: 479,667 B served vs
+  # 1,063,359 B in the tag; same paths/operations/schemas otherwise), so the
+  # two extraction paths produce different artifacts. --from-live (bump.sh)
+  # vendors what the freeze serves; the default path vendors the tag file.
   curl -fsS --max-time 30 "${URL}/doc" -o "${OUT}"
 else
   SRC="${OPENCODE_SRC:-$HOME/src/opencode-v1}"

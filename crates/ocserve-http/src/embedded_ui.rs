@@ -405,7 +405,7 @@ mod tests {
             "line match survives a bump"
         );
         assert_eq!(tag_for(Some("v2")), APP_TAG_V2);
-        assert_eq!(tag_for(Some("1.19.5")), APP_TAG);
+        assert_eq!(tag_for(Some("1.19.6")), APP_TAG);
         // CONTROL: default that selects v2 → first assert fails, red.
     }
 

@@ -1,22 +1,22 @@
 {
  "v1": {
-  "index_bytes": 42422,
-  "index_sha256": "dc308cd00469662d70d5456c091ca508c55ba4d243565b4c58c5f6bc085f5ed0",
+  "index_bytes": 42472,
+  "index_sha256": "6f4b5cc790aba052e6bdd626f41443eb1470c41a9a8bdbeeaee3031c555bd2ba",
   "parts": [
    {
-    "bytes": 5008006,
+    "bytes": 4998198,
     "crate": "ocserve-ui-v1-a",
-    "sha256": "ed3c714926e98ea947e73c55b212d9722eaa184d38a340e5a9ed66e69777ceec"
+    "sha256": "4e4fbee1e07e2f3c54353f953571aa7ee97dffe1a9ef728a7251b0b975820aac"
    },
    {
-    "bytes": 5115627,
+    "bytes": 5177095,
     "crate": "ocserve-ui-v1-b",
-    "sha256": "0b7c1d7b64052c8fada301b2ad36e2d107562f05294b99b236ccbf40c21ef05a"
+    "sha256": "45e434ef93ae2ebe965d470fbab72519bcb40cd0aff733df67f0f9922125a008"
    }
   ],
   "slot": "v1",
-  "tag": "1.19.5",
-  "total": 10123633
+  "tag": "1.19.6",
+  "total": 10175293
  },
  "v2": {
   "index_bytes": 132744,

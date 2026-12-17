@@ -29,7 +29,9 @@ pub struct Runtime {
     pub data_dir: std::path::PathBuf,
     /// The merged document. A v2 config is normalized in place (canonical
     /// keys gain v1-shaped mirrors; the v2 keys stay), so every consumer sees
-    /// one document and `/config` shows both vocabularies.
+    /// one document. The served `/config` drops internal-only synthesized
+    /// keys (`permissions` from legacy `tools`/`permission`) so a v1 config
+    /// still satisfies the closed Config schema.
     pub config: Value,
     /// Parsed models catalog — read ONCE in load_for and reused by
     /// llm_registry (A1: the old re-read double-parsed the 5.3 MB file per
@@ -1305,6 +1307,13 @@ impl Runtime {
         auth: Value,
         cache: Value,
     ) -> Result<Self> {
+        // Upstream v1 `/config` never invents an internal rules array from
+        // legacy `tools`/`permission` (v1 rejects the v2 `permissions` key
+        // outright). `normalize` derives one for the permission engine; strip
+        // it from the SERVED document unless the raw config carried it.
+        // (2026-12-08: a plain v1 config's `/config` leaked a synthesized
+        // `permissions` array and violated the frozen closed Config schema.)
+        let raw_has_permissions = raw_config.get("permissions").is_some();
         let mut config = raw_config;
         // `plugin_origins` exists ONLY in the config handed to the plugin
         // (upstream derives it for the hook). It must never become a served
@@ -1332,6 +1341,9 @@ impl Runtime {
         let (agent, api_agent) = build_agents(&config);
         let command = build_commands(&config)?;
         let (config_providers, provider) = build_providers(&config, &auth, &cache);
+        if !raw_has_permissions && let Some(obj) = config.as_object_mut() {
+            obj.remove("permissions");
+        }
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
@@ -2730,6 +2742,50 @@ mod bare_machine_tests {
             "v2 permission rule missing: {}",
             build["permission"]
         );
+    }
+
+    /// 2026-12-08: a plain v1 config must not echo an internal synthesized
+    /// `permissions` rules array on /config (v1 Config is closed; freeze
+    /// rejects the v2 key outright). The permission engine still gets the
+    /// rule through build_agents.
+    #[test]
+    fn served_config_does_not_synthesize_internal_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::from_parts(
+            dir.path(),
+            json!({"permission": {"bash": "allow"}}),
+            json!({}),
+            json!({}),
+        )
+        .unwrap();
+        assert!(
+            rt.config.get("permissions").is_none(),
+            "synthesized permissions leaked into the served config: {}",
+            rt.config
+        );
+        let build = rt
+            .agent
+            .iter()
+            .find(|a| a["name"] == "build")
+            .expect("build agent");
+        assert!(
+            build["permission"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["permission"] == "bash" && r["action"] == "allow"),
+            "permission engine still needs the derived rule: {}",
+            build["permission"]
+        );
+        // A v2 document that really carries `permissions` keeps it served.
+        let rt2 = Runtime::from_parts(
+            dir.path(),
+            json!({"permissions": [{"action": "bash", "resource": "*", "effect": "allow"}]}),
+            json!({}),
+            json!({}),
+        )
+        .unwrap();
+        assert!(rt2.config["permissions"].is_array());
     }
 
     /// CI 2026-10-08: `serve` on a bare machine (no ~/.config/opencode) died

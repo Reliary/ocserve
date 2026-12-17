@@ -7,7 +7,7 @@ HTTP and SSE API, so the official clients work against it unchanged: the TUI
 
 Two contracts are covered, each checked against the real upstream binary:
 
-- **v1**, frozen at 1.19.5: 188 of 188 operations, used by current clients.
+- **v1**, frozen at 1.19.6: 188 of 188 operations, used by current clients.
 - **v2** (`/api/*`), pinned at 2.2.5: 169 of 169 operations, including every
   route the 2.x TUI calls while booting.
 
@@ -32,8 +32,9 @@ ring, so the file size tracks the data.
 ## At a glance
 
 One client, no traffic, both servers on the same machine with the same config.
-Measured against 1.18.31; the 1.19.5 wire is identical apart from two schema
-descriptions, so these numbers carry over, but they were not re-run on 1.19.5.
+Measured against 1.18.31; the 1.19.5 and 1.19.6 wires are identical apart from
+two schema descriptions, so these numbers carry over, but they were not re-run
+on 1.19.6.
 
 | | ocserve | upstream 1.18.31 |
 |---|---:|---:|
@@ -187,7 +188,7 @@ tuning knobs are there when you need them.
 
 ## Compatibility
 
-### v1 (frozen at 1.19.5)
+### v1 (frozen at 1.19.6)
 
 Verified by differential replay against the frozen upstream binary and a live
 A/B pair harness. Working: sessions and messages with cursor paging, the SSE
@@ -264,7 +265,7 @@ hosted bundle instead.
 
 ### Contract
 
-Wire-compatible with upstream 1.19.5 and opencode 2.2.5. A nightly drift watch
+Wire-compatible with upstream 1.19.6 and opencode 2.2.5. A nightly drift watch
 reports when upstream publishes something newer; adopting it is a manual step
 that re-runs every oracle before any compatibility claim is made.
 
@@ -281,7 +282,7 @@ client-facing contract as Linux.
 **Windows** runs the server, the shell tool, the terminal routes and the frozen
 wire contract. The wire was verified in a Windows 11 LTSC VM: `pair-check` 18
 compared, 0 divergent against `opencode-windows-x64@1.18.31`. That run predates
-the move to 1.19.5 and has not been repeated, because the VM was torn down. The terminal
+the move to 1.19.5/1.19.6 and has not been repeated, because the VM was torn down. The terminal
 routes use ConPTY and are covered on the Windows CI runner by a test that
 spawns a real shell and reads its output back through the PTY. That work found
 four bugs a compile check cannot catch, all fixed: the child environment, the

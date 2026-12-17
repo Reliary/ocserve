@@ -79,8 +79,12 @@ while [ $# -gt 0 ]; do
     --prune) PRUNE=1; shift ;;
     --keep) KEEP=1; shift ;;
     --pull)
-      shift
-      while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do PULL+=("$1"); shift; done
+      # Takes exactly ONE path. The old loop consumed every following argument
+      # whose name did not start with `--`, so `--pull target/debug/ocserve
+      # build -p ocserve` swallowed the cargo verb and printed the usage text:
+      # the flag had never worked (found 2026-12-08 while trying to pull a
+      # debug binary back for replay). Repeat the flag for more paths.
+      _need_arg "$1" "$#"; PULL+=("$2"); shift 2
       ;;
     --print-host) echo "$HOST"; exit 0 ;;
     --) shift; break ;;
