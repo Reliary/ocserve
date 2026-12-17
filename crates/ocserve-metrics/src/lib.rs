@@ -177,15 +177,9 @@ pub fn render() -> String {
     s
 }
 
-/// Current RSS in bytes (Linux VmRSS).
+/// Current RSS in bytes through the shared platform seam.
 pub fn rss_bytes() -> Option<i64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    status
-        .lines()
-        .find(|l| l.starts_with("VmRSS:"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|v| v.parse::<i64>().ok())
-        .map(|kb| kb * 1024)
+    ocserve_store::platform::rss_of_pid(std::process::id())
 }
 
 /// Sample RSS + peak (serve-side task; SRE §2).
@@ -248,7 +242,7 @@ mod tests {
     fn rss_peak_monotonic() {
         sample_rss();
         let a = RSS_PEAK.load(Ordering::Relaxed);
-        assert!(a > 0, "peak set from /proc");
+        assert!(a > 0, "peak set from the platform RSS seam");
         sample_rss();
         assert!(RSS_PEAK.load(Ordering::Relaxed) >= a, "monotonic");
     }

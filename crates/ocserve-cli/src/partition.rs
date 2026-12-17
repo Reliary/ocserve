@@ -57,6 +57,17 @@ fn outcome(enabled: bool, root: Option<PathBuf>) -> Partition {
     }
 }
 
+/// Outcome projection with the caller's uid supplied explicitly. Production
+/// obtains it from the host; fake-filesystem tests supply the fixture owner so
+/// they can exercise the Linux cgroup seam on Unix hosts without `/proc`.
+#[cfg(all(test, unix))]
+fn outcome_with_uid(enabled: bool, root: Option<PathBuf>, uid: Option<u32>) -> Partition {
+    match root {
+        None => Partition::Unavailable("no-v2-cgroup"),
+        Some(root) => setup_in_with_uid(&root, !enabled, uid),
+    }
+}
+
 fn label_and_publish(result: Partition) -> &'static str {
     let label = match &result {
         Partition::Ok => "ok",
@@ -188,6 +199,11 @@ fn our_cgroup_root() -> Option<PathBuf> {
 /// The dance against an explicit root (fake-fs testable; the real root in
 /// prod). `disabled` is computed by the caller so tests pass it directly.
 pub fn setup_in(root: &Path, disabled: bool) -> Partition {
+    let uid = if disabled { None } else { our_uid_opt() };
+    setup_in_with_uid(root, disabled, uid)
+}
+
+fn setup_in_with_uid(root: &Path, disabled: bool, uid: Option<u32>) -> Partition {
     if disabled {
         return Partition::Disabled;
     }
@@ -200,7 +216,7 @@ pub fn setup_in(root: &Path, disabled: bool) -> Partition {
     }
     // ownership: only restructure cgroup dirs we own (delegated user tree);
     // anything root-owned (system units, containers) → degrade flat
-    let Some(uid) = our_uid_opt() else {
+    let Some(uid) = uid else {
         return Partition::Unavailable("uid-unknown");
     };
     if !owned_by_uid(&md, uid) {
@@ -574,10 +590,28 @@ mod tests {
         root
     }
 
+    #[cfg(unix)]
+    fn fixture_uid(root: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(root).unwrap().uid()
+    }
+
+    #[cfg(unix)]
+    fn setup_fixture(root: &Path, disabled: bool) -> Partition {
+        setup_in_with_uid(root, disabled, Some(fixture_uid(root)))
+    }
+
+    #[cfg(unix)]
+    fn outcome_fixture(enabled: bool, root: Option<PathBuf>) -> Partition {
+        let uid = root.as_deref().map(fixture_uid);
+        outcome_with_uid(enabled, root, uid)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn stray_leaf_subdirs_are_swept_but_occupied_ones_survive() {
         let root = fixture(true);
-        assert_eq!(setup_in(&root, false), Partition::Ok);
+        assert_eq!(setup_fixture(&root, false), Partition::Ok);
         let leaf = root.join("kids/tools");
         // Simulate the nested-server leftovers: two EMPTY dirs and one that
         // still looks occupied (we cannot add processes to a fake cgroup, so
@@ -591,10 +625,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn leaves_are_created_and_capped() {
         let root = fixture(true);
-        assert_eq!(setup_in(&root, false), Partition::Ok);
+        assert_eq!(setup_fixture(&root, false), Partition::Ok);
         for name in ocserve_store::cgroup::LEAVES {
             let leaf = root.join("kids").join(name);
             assert!(leaf.is_dir(), "leaf {name} missing");
@@ -670,10 +705,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn happy_path_dance_and_caps() {
         let root = fixture(true);
-        let p = setup_in(&root, false);
+        let p = setup_fixture(&root, false);
         assert_eq!(p, Partition::Ok);
         assert_eq!(
             std::fs::read_to_string(root.join("kids/memory.max")).unwrap(),
@@ -695,26 +731,34 @@ mod tests {
             std::process::id().to_string(),
             "self must be in main/"
         );
-        assert!(setup_in(&root, false) == Partition::Ok, "idempotent re-run"); // KIDS set-once is fine
+        assert!(
+            setup_fixture(&root, false) == Partition::Ok,
+            "idempotent re-run"
+        ); // KIDS set-once is fine
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn glue_maps_enabled_to_dance_and_disabled_to_no_mutation() {
         let root = fixture(true);
         // enabled + real-ish root → Ok (this is the inversion the battery caught)
-        assert_eq!(outcome(true, Some(root.clone())), Partition::Ok);
+        assert_eq!(outcome_fixture(true, Some(root.clone())), Partition::Ok);
         assert!(root.join("kids/memory.max").exists());
         let _ = std::fs::remove_dir_all(&root);
 
         let root = fixture(true);
-        assert_eq!(outcome(false, Some(root.clone())), Partition::Disabled);
+        assert_eq!(
+            outcome_fixture(false, Some(root.clone())),
+            Partition::Disabled
+        );
         assert!(!root.join("main").exists(), "disabled must not mutate");
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(outcome(true, None), Partition::Unavailable("no-v2-cgroup"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn partial_leaf_budget_is_degraded_not_ok() {
         let root = fixture(true);
@@ -722,7 +766,7 @@ mod tests {
         // succeed; the point is that the result cannot be "ok".
         std::fs::create_dir_all(root.join("kids")).unwrap();
         std::fs::write(root.join("kids/tools"), "not a dir").unwrap();
-        let p = setup_in(&root, false);
+        let p = setup_fixture(&root, false);
         assert_eq!(p, Partition::Degraded("leaf-cap-write-failed"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -735,18 +779,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_failures_degrade_without_mutation() {
         let root = fixture(true);
         assert_eq!(
-            setup_in(&root.join("nope"), false),
+            setup_in_with_uid(&root.join("nope"), false, Some(fixture_uid(&root))),
             Partition::Unavailable("root-missing")
         );
         let _ = std::fs::remove_dir_all(&root);
 
         let root = fixture(false);
         assert_eq!(
-            setup_in(&root, false),
+            setup_fixture(&root, false),
             Partition::Unavailable("no-memory-controller")
         );
         assert!(!root.join("main").exists(), "failed probe must not mutate");
@@ -755,7 +800,7 @@ mod tests {
         let root = fixture(true);
         std::fs::remove_file(root.join("cgroup.controllers")).unwrap();
         assert_eq!(
-            setup_in(&root, false),
+            setup_fixture(&root, false),
             Partition::Unavailable("no-controllers-file")
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -773,7 +818,7 @@ mod tests {
         ro.set_mode(0o444);
         std::fs::set_permissions(&sc, ro).unwrap();
         assert_eq!(
-            setup_in(&root, false),
+            setup_fixture(&root, false),
             Partition::Unavailable("subtree-not-writable")
         );
         assert!(!root.join("main").exists());

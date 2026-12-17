@@ -67,18 +67,7 @@ pub fn psi_avg10_centi() -> Option<i64> {
 /// NOT use "first node/bun child of mine" — after any respawn the plugin
 /// browser host can sort first and would be recycled by mistake).
 pub fn rss_of_pid(pid: u32) -> Option<i64> {
-    if pid == 0 {
-        return None;
-    }
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    status
-        .lines()
-        .find(|l| l.starts_with("VmRSS:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse::<i64>()
-        .ok()
-        .map(|kb| kb * 1024)
+    ocserve_store::platform::rss_of_pid(pid)
 }
 
 #[cfg(test)]
@@ -121,9 +110,12 @@ mod tests {
 
     #[test]
     fn rss_reads_own_process() {
-        // this very test process: rss must be > 0
         let me = std::process::id();
-        assert!(rss_of_pid(me).unwrap_or(0) > 0);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(rss_of_pid(me).unwrap_or(0) > 0);
+        } else {
+            assert_eq!(rss_of_pid(me), None);
+        }
         assert_eq!(rss_of_pid(0), None);
         assert_eq!(rss_of_pid(4194305), None); // non-existent high pid
     }

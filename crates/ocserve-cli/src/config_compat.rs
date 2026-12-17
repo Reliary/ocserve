@@ -479,7 +479,10 @@ mod tests {
     #[test]
     fn project_paths_run_root_to_cwd_and_include_dot_opencode() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        // project_config_paths canonicalizes the cwd (macOS tempdirs under
+        // /var resolve to /private/var), so build expectations from the
+        // canonical path too.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
         let nested = root.join("a/b");
         std::fs::create_dir_all(&nested).unwrap();
         let paths = project_config_paths(&nested);

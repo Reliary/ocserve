@@ -76,11 +76,13 @@ fn sigterm_logs_the_drain_line() {
     // SIGTERM, exactly what systemd sends. Guard that the pid we signal is the
     // child we spawned (the stale-listener bug above was a harness defect, but
     // an explicit liveness check makes the failure mode obvious next time).
-    assert!(
-        std::path::Path::new(&format!("/proc/{}", child.id())).exists(),
-        "child pid {} vanished before the signal",
-        child.id()
-    );
+    match child.try_wait().expect("check child before SIGTERM") {
+        None => {}
+        Some(status) => panic!(
+            "child pid {} exited before the signal: {status}",
+            child.id()
+        ),
+    }
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
