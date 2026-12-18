@@ -50,8 +50,10 @@ Differential gates (need the vendored freeze binary; see `bench/pair/`):
 2. Keep commits small and conventional (`feat:`, `fix:`, `docs:`, `test:`).
    A `crates/**/*.rs` change must stage a `TRACEABILITY.md` row (pre-commit).
 3. Run the gates above. All must pass locally before opening the PR.
-4. Open a PR against `main`. CI runs exactly the gates you ran plus the
-   differential suite in `capdiff`/`pair`.
+4. Open a PR against `main`. CI runs the gates you ran plus the offline
+   differential wire replay; the freeze-based differentials (`pair`, `pair-v2`,
+   `capdiff`) run in the local `scripts/nightly.sh` and stay manual until a
+   self-hosted runner exists.
 
 ## Release
 
@@ -60,9 +62,10 @@ Releases are tag-triggered; nothing is built by hand.
 1. Bump `[workspace.package] version` in `Cargo.toml` (all `workspace.dependencies`
    entries in the same file follow it) and commit as `release: vX.Y.Z`.
 2. Push the commit, then tag: `git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`.
-3. `.github/workflows/release.yml` builds linux x86_64 + aarch64, packages
-   tarballs with `SHA256SUMS`, and attaches them to the GitHub Release.
-   macOS/Windows are best-effort (the PTY shim is Linux/glibc).
+3. `.github/workflows/release.yml` builds the seven targets (Linux x86_64/aarch64
+   glibc + x86_64 musl, macOS x86_64/aarch64, Windows x86_64; Windows aarch64 is
+   `continue-on-error`), packages tarballs with `SHA256SUMS`, and attaches them
+   to the GitHub Release.
 4. Deploy a host with `./scripts/install.sh --release` (fetches and verifies the
    artifact; no Rust toolchain needed).
 
@@ -81,7 +84,7 @@ commits (precedence: `TESTING.md` → `PLAN.md` → domain spec):
 
 | Doc | Holds |
 |---|---|
-| `PLAN.md` | scope, milestones, parity ledger §17 |
+| `PLAN.md` | scope, milestones, divergence ledger §18, route coverage §17 |
 | `STORAGE.md` | pragmas, schema, blob/DB crash protocol |
 | `SRE.md` | boot checks, metrics, config knobs, runbook |
 | `MEMORY.md` | memory budget and allocation rules |
@@ -95,8 +98,11 @@ commits (precedence: `TESTING.md` → `PLAN.md` → domain spec):
 - No `unwrap`/`expect`/`panic` in server paths (`ocserve-*` runtime crates).
 - No `unbounded_channel` in runtime code; every channel/cache/pool is bounded
   by construction.
-- No new `unsafe`: the crate-root policy is `#![forbid(unsafe_code)]` except
-  the documented opt-ins (`ocserve-pty`, `ocserve-http`'s `malloc_trim`).
+- No new `unsafe`: crates deny/forbid `unsafe_code` by default. The documented
+  opt-ins are `ocserve-pty`, `ocserve-containment`, `ocserve-http`
+  (`malloc_trim`/`mi_collect`), `ocserve-store` (Linux RSS) and `ocserve-tools`
+  (process-group kill/poll); each site carries `#[allow(unsafe_code)]` and a
+  safety note.
 - Storage goes through the shared `open()` routine; pragmas never inlined.
 - No personal names or absolute home paths anywhere (use `~`/`$HOME`); the
   pre-commit hook enforces this.

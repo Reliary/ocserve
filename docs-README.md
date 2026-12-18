@@ -2,8 +2,8 @@
 
 These documents are the specification (see `AGENTS.md` §1). Two rules enforce
 that: a document missing from this index is not authoritative, and
-`scripts/check-docs.py` rejects dead paths, dangling guard-rule references and
-stale divergences on every commit.
+`scripts/check-docs.py` rejects dead paths, dangling guard-rule references,
+duplicate doc-map rows, stale pins and stale divergences on every commit.
 
 ## Start here
 
@@ -13,6 +13,7 @@ stale divergences on every commit.
 | `CHANGELOG.md` | you are upgrading, or checking what a version actually fixed |
 | `SECURITY.md` | you are exposing the server beyond loopback, or reporting a vulnerability |
 | `CONTRIBUTING.md` | you are sending a change |
+| `AGENTS.md` | you are an agent working in this repository |
 | `THIRD-PARTY.md` | you need the upstream attribution and compatibility framing |
 | `CONTRIBUTORS.md` | you want to know who has contributed, or to add yourself |
 

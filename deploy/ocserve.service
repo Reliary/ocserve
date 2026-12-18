@@ -11,7 +11,7 @@
 # published one (2026-10-26). install.sh rewrites ExecStart to the stable path.
 # Manual equivalent:  scripts/install.sh --bin ~/.local/bin/ocserve
 [Unit]
-Description=ocserve (opencode-compatible server, freeze 1.18.31)
+Description=ocserve (opencode-compatible server)
 After=network.target
 # StartLimit* belong HERE ([Unit]) — as [Service] options systemd ignores
 # them (observed: bind-fail restart loop reached 1582 without tripping).
@@ -100,7 +100,7 @@ MemorySwapMax=0
 ProtectSystem=strict
 # ocserve's own data dir is required; the opencode/plugin paths are optional
 # ("-path" = ignore when absent) so a fresh machine without opencode still boots.
-ReadWritePaths=%h/.local/share/ocserve -%h/.local/share/opencode -%h/.cache/opencode -%h/.config/opencode -%h/src/reliary8
+ReadWritePaths=%h/.local/share/ocserve -%h/.local/share/opencode -%h/.cache/opencode -%h/.config/opencode
 # Plugin logs: magic-context writes os.tmpdir()/magic-context.log. With
 # ProtectSystem=strict that path is read-only, so the plugin's own diagnostics
 # silently vanish (the 2026-10-22 audit could not tell a swallowed transform from

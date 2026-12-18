@@ -2,8 +2,8 @@
 # spec-validate-v2.sh — v2 shape oracle against a throwaway ocserve.
 #
 # Boots the release (or debug) ocserve with OCSERVE_V2=1 under a fixture
-# HOME on a throwaway port, runs spec-validate.py against the 2.0.28
-# contract, then kills the server. Exit 0 = 0 violations; the validator
+# HOME on a throwaway port, runs spec-validate.py against the vendored v2
+# contract (V2_TAG in ocserve-core), then kills the server. Exit 0 = 0 violations; the validator
 # itself enforces the D-V2-UNION allowlist (named divergences only).
 set -euo pipefail
 # The config dir now follows upstream precedence (OPENCODE_CONFIG_DIR >

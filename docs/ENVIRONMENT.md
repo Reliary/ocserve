@@ -19,8 +19,8 @@ for the normal behaviour.
 
 | Variable | Default | Accepted | Meaning |
 |---|---|---|---|
-| `OCSERVE_PORT` | 4096 | 1-65535 | Listen port. Precedence: --port, then ocserve.toml, then this, then 4096. |
-| `OCSERVE_HOSTNAME` | 127.0.0.1 | an address | Bind address. Precedence: --hostname, then ocserve.toml, then this. |
+| `OCSERVE_PORT` | 4096 | 1-65535 | Listen port. Precedence: --port, then OCSERVE_PORT (this), then ocserve.toml, then 4096. |
+| `OCSERVE_HOSTNAME` | 127.0.0.1 | an address | Bind address. Precedence: --hostname, then OCSERVE_HOSTNAME (this), then ocserve.toml, then 127.0.0.1. |
 | `OCSERVE_HOME` | HOME, then USERPROFILE | a directory | Overrides the home directory used for config/cache lookups (harnesses set it). |
 | `OCSERVE_WORKING_DIR` | your home directory | dir[:dir...] (empty = none) | Directories that clients may read project files from, besides the server's own working directory. A client names its project with `x-opencode-directory` or `location[directory]`; anything outside the working directory and these directories is refused. Unset, your home directory is used; set it (even to empty) to replace that. |
 | `OCSERVE_DATA_DIR` | ~/.local/share/ocserve | a directory | State directory: database, blobs, plugin host, snapshots. |
@@ -101,7 +101,7 @@ for the normal behaviour.
 
 | Variable | Default | Accepted | Meaning |
 |---|---|---|---|
-| `OCSERVE_V2` | off | 1 enables | The 96 v2-only operations (opencode 2 engine and routes). |
+| `OCSERVE_V2` | off | 1 enables | The 123 v2-only operations (opencode 2 engine and routes). |
 | `OCSERVE_CONFIG_WATCH` | on | 0 disables | Config hot-reload poller. |
 | `OCSERVE_CONFIG_POLL_MS` | 2000 | milliseconds (min 100) | Config poll interval. |
 | `OCSERVE_LEGACY_SYNC` | on | 0 disables | Legacy opencode to ocserve delta bridge. |
@@ -140,5 +140,5 @@ upstream does.
 | `OPENCODE_DISABLE_MODELS_FETCH` | Disable catalog refresh. |
 | `OPENCODE_CONFIG` | Load an additional explicit config file over the global one (missing file warns; malformed is fatal). |
 | `OPENCODE_CONFIG_CONTENT` | Inline JSON merged as the final local config layer (launchers inject plugins this way). |
-| `OPENCODE_CONFIG_DIR` | Config directory (`opencode.json` **and** `opencode.jsonc` + auto-discovered `plugin/`/`plugins/`); defaults to `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`. The project tree (`./opencode.json(c)`, `.opencode/opencode.json(c)` up to the filesystem root) is merged on top. |
+| `OPENCODE_CONFIG_DIR` | Config directory (`opencode.json` **and** `opencode.jsonc` + auto-discovered `plugin/`/`plugins/`); defaults to `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`. The project tree (`./opencode.json(c)`, `.opencode/opencode.json(c)` up to the git worktree root, or the filesystem root outside a repo, plus `~/.opencode`) is merged on top. |
 | `OPENCODE_DISABLE_PROJECT_CONFIG` | `1`/`true` skips the project-tree config walk; the global files still load. |

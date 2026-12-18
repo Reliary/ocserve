@@ -1,14 +1,21 @@
 # Gap-closure plan: absolute compatibility (v1 + v2), low maintenance, high performance
 
+> **Historical plan — pins below may be superseded.** Current pins: v1 `1.19.6`,
+> v2 `2.2.5` (169 ops bound; 123 v2-only operations behind `OCSERVE_V2=1`), schema 21.
+> The narrative, numbers and decisions below record the state when the work was done;
+> current behavior is in `PLAN.md`, `SRE.md`, `docs/ENVIRONMENT.md` and `TRACEABILITY.md`.
+
+
 Status: **Tiers 1–3 complete** (2026-10-18). Tier 2 shipped as the
 `command`/`skill` transform pair (`K-V2-TRANSFORM`, PR #13); the remaining
 domains stay named divergences with their reasons recorded below. Scope
 agreed 2026-10-17 (all tiers; foreground-only `task`; v2 acceptance pinned to
-the vendored **2.0.28**; service-bound divergences kept).
+the vendored **2.0.28** at the time; the v2 pin is now **2.2.5**, 169/169 ops,
+and a real 2.2.5 client acceptance is in `scripts/v2cli-check.sh`).
 
 ## Findings this plan closes
 
-- **v1: 188 implemented / 0 cited / 0 gaps**; v2: **142 / 0 / 0** (both spec-driven,
+- **v1: 188 implemented / 0 cited / 0 gaps**; v2: **142 / 0 / 0 at this plan's 2.0.28 pin** (now 169/169 at 2.2.5; both spec-driven,
   guard rules 16/16b).
 - **`task` was the one genuine functional hole — now closed** (`K-TASK`). The
   frozen `provider-tools.json` advertises `task` and the default system prompt

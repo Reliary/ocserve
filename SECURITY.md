@@ -29,7 +29,8 @@ for a fix.
 ## Threat model / posture
 
 - ocserve reads the user's existing `~/.config/opencode` config, auth, and
-  model cache **read-only** and never writes to them.
+  model cache. `PATCH /config` writes the shared opencode config by default;
+  `OCSERVE_CONFIG_WRITE=overlay` keeps edits in `~/.config/ocserve/config.json`.
 - Default bind is loopback. Exposure to a network is an operator decision
   (e.g. a Tailscale ACL or a socat forwarder); when bound non-loopback the auth
   policy is the frozen upstream contract (`off` by default, password via
@@ -42,18 +43,20 @@ for a fix.
   directory is locked to 0700 and the unit sets `UMask=0077`; SQLite's recreated
   WAL/SHM inherit owner-only access. `GET /api/credential` echoes values (upstream
   parity). That is safe only because the server is loopback or auth-gated.
-- Access to filesystem routes is contained to the session worktree
-  (`D-FS-CONTAIN`; writers additionally resolve the deepest existing ancestor so
-  a symlink cannot redirect a create out of the tree); MCP tool trust is
-  TOFU-pinned with an enforce mode.
+- Access to filesystem routes is contained to the session worktree through the
+  handle-verified containment primitive in `ocserve-containment` (`D-FS-CONTAIN`;
+  writers create through verified parent directories so a symlink cannot
+  redirect a create out of the tree); MCP tool trust is TOFU-pinned with an
+  enforce mode.
 
 ## Current known divergences
 
 The parity ledger (`PLAN.md §18`, `bench/*/allow.txt`) names every intentional
 difference from upstream. One is security-relevant and documented, not hidden:
 
-- `D-PTY-1`: the PTY connect-token accepts a request with no `Origin`. That is safe on
-  a loopback bind and a hazard on a non-loopback bind.
+- `D-PTY-1`: the PTY connect-token accepts a request with no `Origin` header.
+  That is safe on a loopback bind and a hazard on a non-loopback bind. The PTY
+  output cursor also counts UTF-16 code units rather than bytes.
 
 ## Security Practices
 
@@ -62,13 +65,16 @@ difference from upstream. One is security-relevant and documented, not hidden:
 - **Secret scanning**: gitleaks on every PR diff (`.github/workflows/pr-secret-scan.yml`)
 - **Supply chain**: `cargo-audit` + `cargo-deny` in CI and nightly
 - **Fuzz**: `cargo-fuzz` targets for the parsers (weekly)
-- **Unsafe**: `#![forbid(unsafe_code)]` on every crate that can carry it; the
-  sole opt-in (`ocserve-pty` FFI, `ocserve-http` glibc `malloc_trim`) is
-  documented per-site and asserted in CI
+- **Unsafe**: crates deny/forbid `unsafe_code` by default; the documented
+  opt-in modules are `ocserve-pty` (PTY/FFI), `ocserve-containment` (macOS and
+  Windows handle FFI), `ocserve-http` (`malloc_trim`/`mi_collect`),
+  `ocserve-store` (Linux RSS) and `ocserve-tools` (process-group
+  kill/poll), each `#[allow(unsafe_code)]` with a safety note at the site
 - **Least privilege**: every workflow token is scoped to the minimum
 
 ## Branch Protection
 
-`main` is protected: pull request required, the CI status checks
-(`gates`, `replay`, `capdiff`, `pair`) must pass, and direct pushes are
-restricted. See `.github/workflows/`.
+`main` is protected: pull requests are the normal path and the four required
+status checks are `gates (fmt, clippy, tests, guards, matrix)`,
+`differential wire replay`, `platform check (macos-latest)` and
+`platform check (windows-latest)`. See `.github/workflows/`.

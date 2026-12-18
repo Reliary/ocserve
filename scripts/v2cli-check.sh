@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Live v2 CLIENT acceptance (GAPS-PLAN Tier 1.2) — the Phase A arbitration.
 #
-# ocserve's v2 surface was proven by pair-v2-check driving the 2.0.28 CLI **as a
+# ocserve's v2 surface was proven by pair-v2-check driving the pinned v2 CLI **as a
 # server**; no live v2 CLIENT had ever booted against ocserve. This runs the REAL
-# `@opencode/cli@2.0.28` as a CLIENT (`--server <ocserve>`) through the commands
+# `@opencode/cli` as a CLIENT (`--server <ocserve>`) through the commands
 # that reach the v2 connect + read surface, captures every route it calls, and
 # asserts each is served JSON (not the SPA HTML crash class). Mirrors
 # scripts/tui-check.sh for v1.
@@ -31,7 +31,7 @@ cleanup() {
 trap cleanup EXIT
 
 [ -x "$OCSERVE_BIN" ] || { echo "v2cli-check: build release first ($OCSERVE_BIN missing)" >&2; exit 2; }
-[ -x "$V2CLI" ] || { echo "v2cli-check: 2.0.28 CLI missing at $V2CLI" >&2; exit 2; }
+[ -x "$V2CLI" ] || { echo "v2cli-check: v2 CLI missing at $V2CLI" >&2; exit 2; }
 
 FH="$DATA/fixture-home"
 cp -r "$PWD/testdata/fixture" "$FH"
@@ -53,7 +53,7 @@ curl -s -X POST -H 'content-type: application/json' \
   -d "{\"title\":\"v2cli seed\",\"location\":{\"directory\":\"$DATA\"}}" \
   "http://127.0.0.1:$PORT/api/session" >/dev/null
 
-echo "== driving the real 2.0.28 CLI as a CLIENT against ocserve =="
+echo "== driving the real v2 CLI as a CLIENT against ocserve =="
 run_client() {
   local label="$1"; shift
   timeout 30 "$V2CLI" "$@" --server "http://127.0.0.1:$PORT" </dev/null \
@@ -66,7 +66,7 @@ run_client models models
 if grep -q "v2cli seed" "$DATA/cmd_session_list.out"; then
   echo "ok (client listed the seeded session through the v2 API)"
 else
-  echo "FAIL: the 2.0.28 client did not list the seeded session" >&2
+  echo "FAIL: the v2 client did not list the seeded session" >&2
   tail -15 "$DATA/cmd_session_list.out" >&2
   exit 1
 fi

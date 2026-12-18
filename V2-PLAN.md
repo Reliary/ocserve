@@ -1,5 +1,11 @@
 # V2-PLAN.md — full `opencode2` backend (`feat/v2-engine`)
 
+> **Historical plan — pins below may be superseded.** Current pins: v1 `1.19.6`,
+> v2 `2.2.5` (169 ops bound; 123 v2-only operations behind `OCSERVE_V2=1`), schema 21.
+> The narrative, numbers and decisions below record the state when the work was done;
+> current behavior is in `PLAN.md`, `SRE.md`, `docs/ENVIRONMENT.md` and `TRACEABILITY.md`.
+
+
 Status: P0–P6 built and green (2026-10-16); merged to `main` 2026-10-18 (PR #12,
 PR #13). Reference pin: `@opencode/cli@2.0.28`
 + contract regenerated from `@opencode/protocol@2.0.28` sources (never the stale checked-in file).

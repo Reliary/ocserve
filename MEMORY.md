@@ -1,8 +1,8 @@
 # ocserve — memory management spec ("so lightweight")
 
 Companion to `PLAN.md`. Hard contract: **RSS < 300 MB steady-state (ocserve process only;
-the plugin sidecar is a separate boundary with a 160 MB systemd hard cap — both measured),
-zero swap growth over 24 h**.
+the plugin sidecar is a separate boundary with per-class caps 288 MB high / 320 MB max — both
+measured), zero swap growth over 24 h**.
 
 ## 1. Reconciled budget (fixes the fatal cache×pool arithmetic)
 
@@ -13,12 +13,12 @@ that alone exceeds the entire budget. Corrected line items:
 |---|---|---|
 | Binary + code pages + static | 25 MB | measured at boot, `rss_bytes{phase="boot"}` |
 | SQLite page caches: writer 16 + 4 readers×4 | **32 MB** | role-scoped `cache_size` (STORAGE.md §2); summed at boot, asserted ≤32 MB |
-| tokio: 8 workers × 1 MB stacks + blocking pool 8 × 1 MB | 16 MB | `thread_stack_size(1MB)`, `max_blocking_threads(8)` |
+| tokio: `max(8, parallelism)` workers × 1 MB stacks + blocking pool 16 × 1 MB | 24 MB | `thread_stack_size(1MB)`, `max_blocking_threads(16)` |
 | hyper/reqwest/rustls: ≤16 pooled conns | 12 MB | `pool_max_idle_per_host(4)`, `pool_idle_timeout`, global conn semaphore |
-| SSE fanout: bounded per-subscriber ring (4096 events × ~300 B avg) + disk spill pointer | 2 MB | `broadcast` capacity bound; overflow policy below |
-| ~~rquickjs isolates~~ → **rejected at gate** (PLAN §10 gate result); Node sidecar lives *outside* this budget | 0 MB | child RSS scraped via `ocserve_sidecar_rss_bytes` (160 MB hard cap; measured 106 MB live 2026-10-04) |
+| SSE fanout: one shared ring (1024 frames / 32 MB byte budget, `OCSERVE_EVENT_RING_MB`) | 32 MB | `BUS_CAPACITY` + `ring_byte_budget()`; overflow policy below |
+| ~~rquickjs isolates~~ → **rejected at gate** (PLAN §10 gate result); Node/Bun sidecar lives *outside* this budget | 0 MB | child RSS scraped via `ocserve_sidecar_rss_bytes`; per-class caps `kids/plugin` 288M high / 320M max |
 | zstd/sha256/import chunk buffers (≤1 MB × 2 concurrent) | 12 MB | fixed-size buffer pool, `BytesMut` reuse |
-| Allocator retention headroom | (unmeasured) | **glibc/system allocator — the old "mimalloc purge / MIMALLOC_PURGE_DELAY=500" row was FALSE (no `#[global_allocator]` exists in any crate; corrected 2026-10-04).** Wiring-vs-adopt decision deferred to bytehound profiling (phase 1); retention watched via soak `rss_delta` columns |
+| Allocator retention headroom | (unmeasured) | **glibc on Linux gnu (`MALLOC_ARENA_MAX=1`, `malloc_trim` via `trim_heap`); mimalloc on Linux musl (`mi_collect`) — Darwin keeps the system allocator.** The old "MIMALLOC_PURGE_DELAY" env row was removed; retention watched via soak `rss_delta` columns |
 | Web-UI asset cache (W3) | **0 at boot, ≤ 32 MB cap** | lazy byte-accounted FIFO (WEBUI-PLAN W3): allocates nothing until the first proxied asset fetch; 0 forever under `OCSERVE_UI=0`; per-entry cap 8 MB; `ocserve_webui_asset_cache_bytes` gauge |
 | **Unallocated headroom** | **~146 MB** | absorbs spikes; soak asserts the *slope*, not the peak |
 | **Total** | **300 MB** | |
@@ -39,7 +39,7 @@ is 320 MB max / 288 MB high, with the warm-up absorbed by the difference.
 The service is a tree, not one process. Every class gets its own cgroup
 ceiling so one workload cannot starve another; the unit's `MemoryMax` is only
 a backstop. These are properties of the children we spawn, not of the user's
-job (see `SRE.md §5.5`).
+job (see `SRE.md §5` containment, item 5).
 
 | Node | memory.low | memory.high | memory.max | cpu.weight |
 |---|---|---|---|---|
@@ -57,39 +57,27 @@ single non-reclaimable process is livelocked by direct reclaim rather than
 helped (2026-10-24 hang), so the parent high and `max` are its only bounds. The server outweighs the child classes 5:1
 so a build yields when the API needs CPU, while still using every idle core.
 The service does **not** choose the user's build job count or CPU quota; that
-belongs to the user's own scope (`SRE.md §5.6`).
+belongs to the user's own scope (`SRE.md §5` heavy work, item 6).
 
 ## 2. Global allocator
 
-**Declared runtime setting (2026-10-05): glibc with `MALLOC_ARENA_MAX=1`**
-(single arena — unit `Environment`). Justification + A/B numbers:
-`bench/profiling/OOM-RELOAD-REPORT.md`. glibc stays the allocator; mimalloc
-remains a contingency only if single-arena contention shows up in soak CPU
-(lab showed no wall-time regression).
-
-- **glibc/system allocator (FACT, 2026-10-04)** — `grep -rn "global_allocator|mimalloc"`
-  across every crate: **no `#[global_allocator]` exists**. The previous claim that mimalloc
-  was wired "like reliary8/stria" was a false status label (their main.rs lines are real;
-  ours never landed). Behavior today = glibc malloc (arena hoarding possible; the
-  step-function RSS retention seen in the 2026-10-04 morning soak predates the drain fix
-  and must be re-measured before any allocator choice). **Decision deferred to bytehound
-  profiling (phase 1): wire mimalloc as designed, or adopt glibc honestly and delete the
-  aspiration.** Either way the unit's dead `MIMALLOC_*` env is removed until then.
-- ~~`MIMALLOC_*` env lines in the unit~~ — **dead config until an allocator is
-  actually linked**: no `#[global_allocator]` exists, so the unit's env never
-  reached an allocator (corrected 2026-10-04; lines removed from the unit,
-  allocator wiring decision = phase 1 profiling output).
-- Never rely on `malloc_trim` / glibc returning memory. Profiling = bytehound via
-  LD_PRELOAD against glibc (works today, no code change); a jemalloc-profile build
-  feature does NOT exist yet — do not reference it as if it does.
+**Current policy:** Linux glibc (`target_env = "gnu"`) with `MALLOC_ARENA_MAX=1` and the
+`trim_heap()` `malloc_trim(0)` cadence; Linux musl uses **mimalloc** as the global
+allocator in `ocserve-cli`, together with `mi_collect(true)` in `trim_heap()` (musl has no
+`malloc_trim` and retained the catalog at 447 MB vs 193 MB); Darwin keeps the system
+allocator. The justification and A/B numbers are in `bench/profiling/OOM-RELOAD-REPORT.md`;
+the 2026-10-05 single-arena result was `[220,68,1]/526 MB` plain vs `[69,0,1]/308 MB` with
+`MALLOC_ARENA_MAX=1`, and bytehound showed fragmentation rather than a leak. There is no
+`MIMALLOC_*` environment variable in the unit anymore; `trim_heap()` is the only allocator
+call on the hot path (boot, after every reconcile, and every `OCSERVE_TRIM_SECS`).
 
 ## 3. Tokio runtime (explicit, not defaults)
 
 ```rust
 tokio::runtime::Builder::new_multi_thread()
-    .worker_threads(8)            // default = 22 CPUs = 44 MB of stacks alone; 8 is ample for a proxy/agent server
+    .worker_threads(std::cmp::max(8, available_parallelism())) // floor 8; scales with host
     .thread_stack_size(1 << 20)   // 1 MB (default 2 MB); async tasks are shallow
-    .max_blocking_threads(8)      // DEFAULT IS 512 × 2 MB = 1 GiB worst case — the #1 RSS bomb
+    .max_blocking_threads(16)     // DEFAULT IS 512 × 2 MB = 1 GiB worst case — the #1 RSS bomb
     .enable_all().build()
 ```
 - rusqlite calls are blocking → they go through a **dedicated small blocking pool** guarded by
@@ -135,7 +123,7 @@ tokio::runtime::Builder::new_multi_thread()
 
 ## 5. Measurement and gates
 
-- `/proc/self/status` VmRSS polled every 10 s into `rss_bytes` gauge; per-phase markers
+- Process RSS (`platform::rss_of_pid`) polled into `ocserve_rss_bytes`; per-phase markers
   (`boot`, `import`, `steady`, `soak`).
 - Import KPI measured as: import → idle 10 min → RSS ≤ steady budget (allocator purge/decay observed;
   raw peak during import may transiently exceed — reported separately as `rss_peak_bytes`).

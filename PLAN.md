@@ -1,11 +1,14 @@
 # ocserve: an independent Rust server for the opencode API
 
-Status (2026-10-26): **v0.6.10** is a tag-triggered CI release (binaries +
-SHA256SUMS from `release.yml`) **and** a crates.io release: the web UI is split
-at zstd frame boundaries into six `ocserve-ui-*` asset crates, so every part
-stays under the registry's 10 MiB per-crate cap and `cargo install ocserve`
-delivers the same binary as the tarball. This document originated as the build
-plan; the milestone record, route coverage (§17), divergence ledger (§18) and standards below are current.
+Status (2026-12-17): **v0.7.6** is the latest release: tag-triggered CI
+binaries for seven targets with `SHA256SUMS` (`release.yml`) and a crates.io
+release: the web UI is split at zstd frame boundaries into six
+`ocserve-ui-*` asset crates, so every part stays under the registry's 10 MiB
+per-crate cap and `cargo install ocserve` delivers the same feature set as the
+tarball. The wire contract is pinned to opencode **1.19.6** (v1) and **2.2.5**
+(v2); schema version **21**, 18 workspace crates and 75 guard rules. This
+document originated as the build plan; the milestone record, route coverage
+(§17), divergence ledger (§18) and standards below are current.
 Every claim is sourced from local trees/service/DB measurements, direct empirical tests, or a
 verified reference (§12). Nothing is aspirational.
 
@@ -64,32 +67,36 @@ oc-remote     ──HTTP──▶   │  auth       │  REST + SSE      │  Ev
                          │ (freeze C3)  │                  │  Store         │                 │
                          └─────────────┴──────────┬───────┴────────┬────────┴─────────────────┘
                                                   │                │
-                                     SQLite (WAL, main-DB FTS5)   plugin host (rquickjs + esbuild shims)
+                                     SQLite (WAL, main-DB FTS5)   plugin host (Node/Bun sidecar + protocol shims)
                                      + external chunked blob store  MCP client (stdio + StreamableHTTP)
 ```
 
-Workspace crates (rust ≥1.86, edition 2024; release profile per `SRE.md §5`):
+Workspace crates (rust 1.98+, edition 2024; release profile per `SRE.md §5`):
 
 | Crate | Responsibility |
 |---|---|
 | `ocserve-core` | session domain, inbox admission, agent loop, compaction, event bus, permissions |
 | `ocserve-http` | axum router, auth, SSE writer (byte-golden frames), error envelope |
-| `ocserve-store` | single-writer store, role-scoped pools, blob store, FTS5, importer |
+| `ocserve-store` | single-writer store, role-scoped pools, blob store, FTS5, importer primitives |
+| `ocserve-containment` | handle-verified path containment (Linux/macOS/Windows) |
+| `ocserve-metrics` | process-wide Prometheus text registry (no external metrics crate) |
+| `ocserve-pty` | PTY spawn/read/write/resize (Linux, macOS, ConPTY on Windows) |
 | `ocserve-llm` | providers (openai-compatible first), auth.json, stream assembly + fuzz harness |
 | `ocserve-tools` | bash, read, write, edit, glob, grep, webfetch, task, question, todowrite |
 | `ocserve-mcp` | MCP stdio + StreamableHTTP + legacy SSE client, OAuth token store |
-| `ocserve-plugin` | rquickjs host + shims; Bun sidecar fallback protocol |
+| `ocserve-plugin` | Node/Bun sidecar host (v1 + v2 plugin shims); normalizer cache |
 | `ocserve-importer` | streaming 20-session read-only importer |
-| `ocserve` | `serve`, `import`, `doctor`, `bench` |
+| `ocserve` | CLI: `serve`, `import`, `doctor`, `backup`, `replay`, `models`, `env-reference` |
+| `ocserve-ui-v1-{a,b}` / `ocserve-ui-v2-{a,b,c,d}` | embedded web-UI shards (v1 1.19.6, v2 2.2.5) |
 
 ## 3. Contract freeze (before any endpoint code)
 
 | Artifact | Freeze | Verification |
 |---|---|---|
-| Upstream server | opencode **1.19.6** (moved 2026-12-08 from 1.19.5; the contract is structurally identical — 162 paths / 188 ops / 472 schemas — and the tag's `packages/sdk/openapi.json` is byte-identical to 1.19.5; the served `/doc` omits the SDK's `x-codeSamples` decoration) | `/global/health` → `{"healthy":true,"version":"1.19.6"}` (probed live) |
-| TUI | same Homebrew 1.19.6 | attach against ocserve in CI |
-| oc-remote | commit `bb43e7b` (v1.9.0 tree) | instrumented build in CI |
-| Wire surface | 162 paths in v1 tree `packages/sdk/openapi.json` ∩ 74 oc-remote calls; TUI-only `/tui/*` hit-set **captured** behind proxy at M1 (not assumed) | mechanical diff report |
+| Upstream server | opencode **1.19.6** (moved 2026-12-17 from 1.19.5; the contract is structurally identical — 162 paths / 188 ops / 472 schemas — and the tag's `packages/sdk/openapi.json` is byte-identical to 1.19.5; the served `/doc` omits the SDK's `x-codeSamples` decoration) | `/global/health` → `{"healthy":true,"version":"1.19.6"}` (probed live) |
+| TUI | upstream TUI at the same v1 pin | `scripts/tui-check.sh` (local/manual; not a hosted CI job) |
+| oc-remote | commit `bb43e7b` (v1.9.0 tree) | static audit in `PLAN.md §17`; live client harness `scripts/tui-check.sh` (manual/local) |
+| Wire surface | 162 paths / 188 ops in v1 tree `packages/sdk/openapi.json` ∩ 74 oc-remote calls; TUI-only `/tui/*` hit-set **captured** behind proxy at M1 (not assumed) | `GET /doc` + generated coverage guard (`bench/openapi/`) |
 | SSE wire | raw bytes + headers: **no `id:`, no `retry:`**, `server.connected` then 10 s JSON `server.heartbeat` (first tick dropped), exact header set (`Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, `X-Content-Type-Options: nosniff`), `server.instance.disposed` on teardown | byte-golden capture |
 | Auth mode | **recorded from live instance**: `/config` answered 200 with no `Authorization` → freeze auth mode = `off`; ocserve supports `auth=off\|basic`, default off, replay tests both | capture across all 74 calls + SSE handshake |
 | Plugins | hook usage of 3 live plugins **plus** full upstream hook-name table (implemented / skipped+logged / doctor-fatal) — plugins update independently of opencode releases | static scan of installed bundles vs dispatcher table |
@@ -112,11 +119,12 @@ Error envelope + status codes byte-match upstream (oc-remote's Ktor deserializer
 
 **SSE semantics (contract, not implementation detail):**
 - Frames exactly as freeze §3 — no ids, no retry hints, heartbeat cadence as above.
-- Per-subscriber bounded ring (`sse_ring_events`, default 4096). **Overflow policy:
-  disconnect the subscriber with clean teardown; client recovers via REST snapshot on
-  reconnect** (upstream buffers unboundedly — we must not; the divergence is deliberate and
-  covered by a harness test: stall a client 30 s during a 5 MB burst, reconnect, diff UI
-  state via REST).
+- One shared ring bounded by count (`BUS_CAPACITY`, 1024 frames) **and** bytes
+  (`OCSERVE_EVENT_RING_MB`, default 32 MB), not a per-subscriber queue. **Overflow
+  policy:** the slowest subscriber lags; it is disconnected and recovers via REST
+  snapshot on reconnect (upstream buffers per subscriber unboundedly — we must not;
+  the divergence is deliberate and covered by a harness test: stall a client during
+  a burst, reconnect, diff UI state via REST).
 - Backpressure: never block the event bus on one subscriber; slow clients never grow RSS.
 - Abort/interrupt semantics replay-tested mid-stream.
 
@@ -217,10 +225,9 @@ tool-output compression before compaction; durable event log + checkpoints for r
   `test(corpus): …` commit. This keeps the maintenance load at the "30–60 min per minor"
   level already designed for.
 - **v2 is adopted, not chased.** CORRECTION 2026-10-16: the "pre-release" premise
-  below is stale. v2 ships on npm as a separate scope — `@opencode/cli@2.0.28`,
-  `@opencode/client`, `@opencode/server`, `@opencode/protocol` (all 2.0.28,
-  published 2026-10-13; ten 2.0.x releases in the preceding month) — while
-  `opencode-ai@latest` stays the v1 line (1.19.0). The adoption trigger
+  below is stale. v2 ships on npm as a separate scope — the **2.2.5** pin today
+  (`@opencode/cli@2.2.5`, contract 169 ops; at the time of this note it was 2.0.28) —
+  while `opencode-ai@latest` stays the v1 line. The adoption trigger
   ("a v2 stable tag exists on npm") has therefore FIRED, and the v2 backend
   shipped (tracked in `V2-PLAN.md`, merged on `main`). What remains true from the
   original posture: v2 intentionally breaks v1 plugins/server/TUI contracts, so
@@ -288,11 +295,15 @@ Auth plugins: out (user decision). Dispatcher nevertheless carries the full upst
    better-sqlite3/bun-branch detection, TTY UI modules → a dozen shims plus a *synchronous*
    SQLite bridge = deadlock-prone). Rejected before any rquickjs code was written.
 3. State under `~/.local/share/ocserve/plugin/{name}/`.
-4. **Gate result (M4b, 2026-10)**: Node v25 sidecar (bun is not installed on this host;
-   Node is, with `node:sqlite`) — NDJSON JSON-RPC over stdio, host files materialized next
-   to the data dir, plugin chatter forced to stderr so framing cannot corrupt, RPC deadline
-   30 s, declared *outside* ocserve's 300 MB budget with child RSS scraped into metrics
-   (≤80 MB target). Extraction chain ported from `readV1Plugin`+`getLegacyPlugins`
+4. **Gate result (M4b, 2026-10; runtime updated later)**: the plugin sidecar runs
+   as an NDJSON JSON-RPC child over stdio, preferring **Bun** and falling back to
+   **Node** (`OCSERVE_PLUGIN_RUNTIME=node|bun` forces one); host files are
+   materialized next to the data dir, plugin chatter goes to stderr so framing
+   cannot corrupt, RPC deadlines are per hook class (60 s transforms/context,
+   180 s tool hooks, 300 s plugin tools). It is declared outside ocserve's
+   300 MB main budget and capped per class in its own cgroup leaf (plugin
+   288 MB high / 320 MB max; `MEMORY.md §1.1`). The early "≤80 MB" target was
+   not achievable with the embedding stack and was replaced by measurement. Extraction chain ported from `readV1Plugin`+`getLegacyPlugins`
    (PluginModule.server → default object.server → default fn → named fn exports); hook
    semantics = v1 sequential `fn(input, output)` mutation; `bun:sqlite` satisfied by a
    node:sqlite shim on both the ESM import path (module.register resolver) and the CJS
@@ -412,9 +423,9 @@ byte-golden capture of live `/global/event`; contentless-FTS retest under bundle
 
 1. Plugin fallback boundary (B3): **ANSWERED** — sidecar RSS measured 121–151 MB under a
    160 MB cap (MEMORY provenance; heap default 128 via `OCSERVE_PLUGIN_HEAP_MB`).
-2. Snapshot/revert for imported sessions: **OUT** — snapshot/git-revert engine is out of
-   MVP (§2/§17); re-affirmed with evidence 2026-10-03 (session diff depends on it;
-   oc-remote's REST diff caller is dead code). Reopen only as its own project.
+2. Snapshot/revert for imported sessions: **SHIPPED** — the shadow-git snapshot engine and
+   real revert/unrevert (plus `/vcs/apply`) shipped after the 2026-10-03 "out" decision;
+   see `SNAPSHOT.md` (`K-SNAPSHOT`).
 3. Network: **ANSWERED** — socat tailnet forwarder shipped (`ocserve-tailscale-forward.service`).
 4. `native` CPU profile: **STILL OPEN** — portable default ships; decide if a native-tuned
    laptop build is worth the artifact matrix.
@@ -422,7 +433,8 @@ byte-golden capture of live `/global/event`; contentless-FTS retest under bundle
    (`ocserve.service` takes 4901, Homebrew opencode stays installed as instant rollback);
    gate on the migration-readiness checklist (T5) before scheduling.
 
-### 15.5 Migration readiness snapshot (2026-10-03 — gates BEFORE cutover)
+### 15.5 Migration readiness snapshot (2026-10-03 — **historical**; cutover completed
+and the service has been running since; current state is in `SRE.md §5` and `ocserve doctor`)
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -573,7 +585,7 @@ current anywhere.
 | `D-GOAL-CHANGED` | The goal RPC emits no `changed` event (upstream publishes one on every goal write from the built-in plugin's `rpc.events`). No shipped client subscribes at 2.2.5: greps of the app, TUI and CLI find zero consumers, and `get` is polled by nothing either — the state is only ever written by our own loop. Named so a future client that needs the event is a small addition, not a discovery. | accepted |
 | `D-GOAL-REVIEWER-ACCOUNTING` | The reviewer call is transient (no session writes, exactly like upstream's `session.generate`), so its tokens and cost do NOT land in the session meter. Whether upstream bills them is unprobed: comparing would need a live paid model turn on the reference. Until probed, this row is the honest statement of our behaviour rather than a claim of parity. The spend is not unattributed: `RunOpts::attribution_session` makes the reviewer count into `ocserve_transient_tokens_total{owner="session"}`. | accepted |
 | `D-GOAL-RPC-PRECEDENCE` | `POST /api/rpc/opencode.goal/get` is answered from ocserve's own `session_goal` table BEFORE any plugin dispatch, so a user plugin registering the same RPC id would be shadowed. Upstream's built-in plugin registers the id first, and no plugin on either side registers it today, so the observable behaviour is identical. | accepted |
-| `D-GOAL-V1-SURFACE` | The goal loop is a v2 feature upstream (first shipped at 2.2.1, where it is a built-in plugin). ocserve implements it natively and exposes the COMMAND on both surfaces, so a 1.x client can drive it too. That is additive: upstream 1.19.5 has no `goal` command at all, and a client that never types `/goal` sees no difference. | accepted |
+| `D-GOAL-V1-SURFACE` | The goal loop is a v2 feature upstream (first shipped at 2.2.1, where it is a built-in plugin). ocserve implements it natively and exposes the COMMAND on both surfaces, so a 1.x client can drive it too. That is additive: upstream 1.19.6 has no `goal` command at all, and a client that never types `/goal` sees no difference. | accepted |
 | `D-TIMEOUT-STALL` | Timeout budgets: first real data 300 s (matches upstream `headerTimeout` default 300_000 ms), then a 120 s silent-stream budget where upstream `chunkTimeout` also defaults to 300 s. The tighter mid-stream budget is deliberate reliability (`OCSERVE_PROVIDER_STALL_SECS` raises it). CORRECTION 2026-11-04: the bump analysis claimed `timeoutFetch` was new in 1.19.5 — it exists at 1.18.31; 1.19.5 refactors it and applies it to ai-gateway's own clients. The wire axis is unchanged for us. Per-provider `options.headerTimeout`/`chunkTimeout` from config are not yet threaded (env only). | accepted |
 | `D-HEADERS-FAMILY` | The provider session-header family is chosen by `is_zen()` (the only `opencode*` endpoint the registry installs). A config provider whose id starts with `opencode` but whose baseURL points elsewhere would get the `x-session-affinity` family, where upstream keys off `providerID.startsWith("opencode")` (request.ts:187). | accepted |
 | `D-FIND-IGNORE` | `/find` uses an explicit exclude list where upstream discovers ignores from `.gitignore`. | open |
@@ -643,12 +655,12 @@ Historical rows kept for the tokens' own history, all closed: `D-GENERATE-EPHEME
 
 ## 17. oc-remote route coverage (exhaustive client audit)
 
-Source: static extraction of all58 route templates + call graph from
+Source: static extraction of all 58 route templates + call graph from
 `~/src/oc-remote` (`OpenCodeApi.kt` + callers), diffed against ocserve's router.
 Status codes: **live** = implemented + tested this session; **probe-by-design** =
 the client probes for MiMoCode extensions; vanilla opencode also 404s, so our
 404 *is* freeze behavior; **out** = explicitly out of MVP scope with reason;
-**batch N** = planned follow-up batches (not yet implemented).
+**batch N** = follow-up batches from the 2026-10-03 audit, since implemented (the status cells below carry the final state).
 
 | Route (oc-remote) | Method | Status |
 |---|---|---|

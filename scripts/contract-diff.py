@@ -17,7 +17,7 @@ classifies every operation into exactly one bucket:
                        (known list in STUBS: messages content[], /history)
   new-v2             — in v2 only; unbuilt engine surface
   v1-only            — in the frozen contract only; kept forever (legacy +
-                       1.18.31 /api/* hybrid)
+                       the frozen v1 /api/* hybrid)
   removed            — in v1 doc but gone from v2 with no successor (informational)
   conflict           — same method+path with a same-name field-type collision
                        (blocks superset serving; must be zero — see below)
@@ -46,7 +46,7 @@ Usage:
 
 --v2/--delta exist so the bump pipeline can classify a NEW upstream release
 without editing the hardcoded V2 constant: cross-line answers "does the new v2
-still cover ocserve", same-line answers "what did upstream change 2.0.28→2.0.32".
+still cover ocserve", same-line answers "what did upstream change between two v2 tags".
 """
 import copy
 import json

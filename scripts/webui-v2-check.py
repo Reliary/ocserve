@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live v2 web-UI browser acceptance (GAPS-PLAN Tier 1.3).
 
-Boots ocserve with OCSERVE_UI_PACK=2.0.28 (the embedded 2.0.28 web shell) and
+Boots ocserve with OCSERVE_UI_PACK=v2 (the embedded v2 web shell) and
 drives it with a real headless Chromium via Playwright: loads `/`, waits for the
 SPA to mount, and asserts:
 
@@ -9,11 +9,11 @@ SPA to mount, and asserts:
   - the page's own network calls to the ocserve API return JSON (not HTML),
   - no uncaught JS error / no failed module load.
 
-This mirrors the v1 web-UI live acceptance and turns the 2.0.28 pack from
+This mirrors the v1 web-UI live acceptance and turns the v2 pack from
 "asset-level verified" into "browser-verified". Manual/nightly.
 
 Usage: scripts/webui-v2-check.py <base-url>   (server must already run with
-       OCSERVE_UI_PACK=2.0.28)
+       OCSERVE_UI_PACK=v2)
 Exit 0 on green; 1 on any HTML API response or JS error; 2 on boot/timeout.
 """
 import sys

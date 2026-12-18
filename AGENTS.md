@@ -19,7 +19,6 @@ tests pass.
 | `SNAPSHOT.md` | file snapshots, `revert`/`unrevert`/`session diff`, `/vcs/apply`: upstream mechanism line-cited, divergences, bounds, side-effect test plan, guard rule 29 (mutating-endpoint class closure) |
 | `V2-PLAN.md` | opencode2 engine (P0–P6): inbox/coordinator/claims, flat decoder, union wire, dual events, log replay, form service, pair-v2 oracles |
 | `V2-PARITY-PLAN.md` | full v2 parity (Phases A–F): TUI boot closure, aliases, S/M families, web pack, L-verdicts; maintenance machine (`bump.sh`), Rust-native rule, kill criteria K1–K7 |
-| `V2-PLAN.md` | v2 engine internals: inbox/coordinator/claims, union wire, dual events, log replay, form service, pair-v2 oracles |
 | `V2-EXECUTION-PLAN.md` | the pristine/impressive program (decisions D1–D7, Phases 0–5): guard self-proof, password auth, mutation baseline, v2 plugin shim, G2, drift |
 | `PLATFORM.md` | macOS/Windows support: measured ground truth per platform, antagonism ledger A1–A15, the platform seam design, phases S/G/P/W/V with per-phase exit criteria, divergence ledger, and the performance position (no cross-platform claim) |
 | `GAPS-PLAN.md` | gap closure (Tier 1 real holes + acceptance, Tier 2 v2 plugin depth, Tier 3 hygiene) |
@@ -68,8 +67,10 @@ are the bar — "mostly passing" does not exit.
    corpora pass the secret scanner before commit.
 9. **Naming/paths**: no personal names or absolute home paths in any file (use `~`/`$HOME`);
    banned-string check runs pre-commit.
-10. **Unsafe**: `forbid(unsafe_code)` per crate unless a crate explicitly opts into a
-    reviewed `unsafe` module (justify in the crate README; blob/zstd interop likely candidates).
+10. **Unsafe**: `deny`/`forbid(unsafe_code)` per crate unless it opts into a reviewed
+    `#[allow(unsafe_code)]` site with a safety note (current opt-ins: `ocserve-pty`,
+    `ocserve-containment`, `ocserve-http` allocator trim, `ocserve-store` Linux RSS,
+    `ocserve-tools` process-group kill/poll).
 11. **Non-ocserve services are read-only**: agents and scripts may *inspect* any host service
     (`status`/`cat`/`show`/`is-active`/health) but only ever mutate `ocserve*` units — no
     drop-ins, env changes, starts/stops/restarts of other units (opencode included).
@@ -103,7 +104,7 @@ chore(ci): mutation gate for ocserve-core                           # TESTING §
 - Never commit: fixtures with real secrets, `.db` files, recordings > agreed size (store
   under `testdata/` with LFS policy decided at M0), profiler dumps, `target/`.
 
-**Before every commit:** `cargo fmt --check && cargo clippy --workspace -- -D warnings &&
+**Before every commit:** `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings &&
 cargo test --workspace && ./scripts/check-guards.sh && ./scripts/check-matrix.sh`
 (plus the area's gate: storage → `STORAGE.md §7`, memory → `MEMORY.md §5`, wire →
 differential replay). `check-guards.sh` is the static guardrail set (swallowed storage
@@ -131,8 +132,8 @@ main ─────────────●────●──────
 3. **Milestone branches** (`m0` … `m5`): only when a milestone needs a stable integration
    lane while topic work continues (M0 harness, M3 import — likely). Cut from `main`, merge
    back only when `TESTING.md §8` exit criteria are green; delete after merge.
-4. **Tags**: `m0-exit`, `m1-exit`, … (milestone exits), `contract-1.18.31-rN` (golden corpus
-   generations), `v0.x.y` (usable builds, cut from `main` only at milestone exits or later).
+4. **Tags**: `m0-exit`, `m1-exit`, … (milestone exits), `contract-<pin>-rN` (golden corpus
+   generations for the pinned freeze), `v0.x.y` (usable builds, cut from `main` only at milestone exits or later).
    A tag is the rollback unit — the systemd unit keeps the previous tag's binary path.
 5. **Merge policy**: squash-merge topic branches (one concern = one `main` commit, keeps
    the requirement↔commit mapping clean); milestone branches merge with a merge commit
@@ -144,10 +145,11 @@ main ─────────────●────●──────
 8. **Release/rollback flow**: `main` → tag → CI builds binary → deploy. Regression found
    after a tag: revert-merge on `main` (or redeploy previous tag) first, root-cause second.
    Never hotfix on a tag.
-9. **No remote pressure**: the repo may stay local; when a remote appears, the same rules
-   apply as CI-required PRs (gates as required checks). Contract-freeze changes
-   (`PLAN.md §3`) are *always* PR-reviewed even solo — a self-review with the diff of
-   freeze artifacts attached.
+9. **Remote-as-CI**: the repo is public on GitHub (`Reliary/ocserve`) and `main` is
+   branch-protected; the four required checks are `gates`, `differential wire replay`,
+   `platform check (macos-latest)` and `platform check (windows-latest)`. Contract-freeze
+   changes (`PLAN.md §3`) are *always* PR-reviewed even solo — a self-review with the diff
+   of freeze artifacts attached.
 
 **Sequencing from the ground up (fits the milestones):**
 - Day 0: `git init`, this file + the core docs, `chore: initial spec set`, tag `m0-start`.

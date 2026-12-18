@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Split a pinned web-UI pack into per-part asset crates (rule 17).
 
-Why: crates.io rejects any `.crate` above 10 MiB (10,485,760 B). The 2.0.28
+Why: crates.io rejects any `.crate` above 10 MiB (10,485,760 B). The v2
 closure is 25.6 MB and the 1.18.31 closure 10.2 MB, so a single
 `ocserve-http` crate cannot carry both. Splitting the OCAP2 blob at **zstd
 frame boundaries** keeps the format, the loader, the 16 MiB cache and the

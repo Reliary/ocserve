@@ -2,8 +2,9 @@
 
 ## opencode
 
-`ocserve` is an independent reimplementation of the opencode server API
-(clean wire compatibility; original Rust source). The upstream project is
+`ocserve` is an independent Rust reimplementation of the opencode server API
+(wire-compatible; upstream source was read to port semantics, not copied as a
+fork). The upstream project is
 distributed under the MIT License, whose terms (retained below) permit
 derivative works, modification, and redistribution provided the copyright
 notice and permission notice are retained:
@@ -46,9 +47,12 @@ byte-equivalently to the frozen upstream.
 
 ## Embedded web UI
 
-`crates/ocserve-http/assets/webui/<tag>.pack.zst` is the built `packages/app` web client,
-captured from the pinned upstream build through its public HTTP interface
-(`scripts/extract-app.sh`) and embedded via `include_bytes!` so ocserve serves
-the fully version-matched UI offline (upstream parity: the upstream binary
-embeds its own `app/dist`). It is MIT-licensed upstream code, covered by the
-opencode notice above; regenerated only on a deliberate upstream version bump.
+The embedded web UI is the built `packages/app` client, captured from the
+pinned upstream build through its public HTTP interface (`scripts/extract-app.sh`)
+and embedded via `include_bytes!` so ocserve serves the version-matched UI
+offline (upstream parity: the upstream binary embeds its own `app/dist`). The
+packs live in `crates/ocserve-http/assets/webui/` (`parts.json` + `*.index.bin` /
+`*.manifest.json`) and are sharded at zstd frame boundaries into the six
+`ocserve-ui-v1-{a,b}` / `ocserve-ui-v2-{a,b,c,d}` crates. It is MIT-licensed
+upstream code, covered by the opencode notice above; regenerated only on a
+deliberate upstream version bump.
