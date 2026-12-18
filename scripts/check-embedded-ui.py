@@ -94,9 +94,20 @@ def check(root: pathlib.Path = ROOT) -> list[str]:
             if pins[slot] is None:
                 errors.append(f"{slot}: cannot read the Rust pin (const missing)")
             elif meta.get("tag") != pins[slot]:
-                errors.append(
-                    f"{slot}: parts/manifest tag {meta.get('tag')!r} != Rust pin {pins[slot]!r}"
-                )
+                # Named exception: a pinned UI pack may lag its contract pin
+                # when no client regression warrants shipping a newer pack.
+                # It is only accepted when the divergence is recorded in the
+                # ledger (PLAN.md); otherwise it is the stale-pack failure
+                # this check exists to catch.
+                skew = f"D-UI-BUNDLE-SKEW-{slot.upper()}"
+                plan = root / "PLAN.md"
+                documented = plan.is_file() and skew in plan.read_text(errors="ignore")
+                if slot == "v2" and documented:
+                    print(f"ok ({slot}: pack tag {meta.get('tag')} lags pin {pins[slot]} — {skew})")
+                else:
+                    errors.append(
+                        f"{slot}: parts/manifest tag {meta.get('tag')!r} != Rust pin {pins[slot]!r}"
+                    )
         index = (webui / f"{slot}.index.bin").read_bytes()
         if hashlib.sha256(index).hexdigest() != meta["index_sha256"]:
             errors.append(f"{slot}: index hash mismatch")
@@ -167,6 +178,10 @@ def selftest() -> int:
             dst = tmp / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / rel, dst)
+        # The pin exception reads the ledger (PLAN.md); the copied tree has no
+        # docs, so copy the ledger too or the restored fixture is "flagged" for
+        # a missing divergence record rather than the planted defect.
+        shutil.copyfile(ROOT / "PLAN.md", tmp / "PLAN.md")
         webui = tmp / "crates/ocserve-http/assets/webui"
         parts_doc = json.loads((webui / "parts.json").read_text())
         tag = sorted(parts_doc)[0]

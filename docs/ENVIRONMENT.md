@@ -101,7 +101,7 @@ for the normal behaviour.
 
 | Variable | Default | Accepted | Meaning |
 |---|---|---|---|
-| `OCSERVE_V2` | off | 1 enables | The 123 v2-only operations (opencode 2 engine and routes). |
+| `OCSERVE_V2` | off | 1 enables | The 171 v2-only operations (opencode 2 engine and routes). |
 | `OCSERVE_CONFIG_WATCH` | on | 0 disables | Config hot-reload poller. |
 | `OCSERVE_CONFIG_POLL_MS` | 2000 | milliseconds (min 100) | Config poll interval. |
 | `OCSERVE_LEGACY_SYNC` | on | 0 disables | Legacy opencode to ocserve delta bridge. |

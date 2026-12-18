@@ -38,6 +38,8 @@ V2BIN="${V2_BIN:-}"
 if [ -z "$V2BIN" ]; then
   _staged="/var/tmp/ocserve-bump-$V2_VER/cli/package/bin/opencode"
   if [ -x "$_staged" ]; then V2BIN="$_staged"
+  elif [ -x "/var/tmp/ocserve-v2probe-263/cli/package/bin/opencode" ] && [ "$V2_VER" = "2.6.3" ]; then
+    V2BIN="/var/tmp/ocserve-v2probe-263/cli/package/bin/opencode"
   else V2BIN="/var/tmp/ocserve-scratch/ocli/node_modules/@opencode/cli-linux-x64/bin/opencode"; fi
 fi
 
@@ -85,7 +87,10 @@ python3 - "$CFG/opencode.json" "$HF/.config/opencode/opencode.json" \
 import json, sys
 src, *dsts = sys.argv[1:]
 cfg = json.load(open(src))
-cfg.setdefault("experimental", {}).update({"schedules": True, "artifacts": True})
+cfg.setdefault("experimental", {}).update({
+    "schedules": True, "artifacts": True, "env_secrets": True, "machines": True,
+    "no_project": True, "mcp_apps": True, "session_asset": True,
+})
 for d in dsts:
     json.dump(cfg, open(d, "w"), indent=2)
 PYCFG
@@ -284,16 +289,42 @@ for name, path in [
 # their feature flags ON in the fixture config, so schedules/artifacts are
 # exercised in their real shape rather than only their refusal path.
 for name, method, path, body in [
-    ("schedule-create-in", "POST", "/api/experimental/schedule",
-     {"sessionID": "@SID", "prompt": "p", "when": {"in": "10 minutes"}}),
-    ("schedule-create-cron", "POST", "/api/experimental/schedule",
-     {"sessionID": "@SID", "prompt": "p", "when": {"cron": "*/5 * * * *"}}),
-    ("schedule-create-badwhen", "POST", "/api/experimental/schedule",
-     {"sessionID": "@SID", "prompt": "p", "when": {"nonsense": 1}}),
-    ("schedule-create-empty", "POST", "/api/experimental/schedule", {}),
-    ("schedule-list", "GET", "/api/experimental/schedule?sessionID=@SID", None),
-    ("schedule-missing", "GET", "/api/experimental/schedule/sch_nope", None),
-    ("schedule-pause-missing", "POST", "/api/experimental/schedule/sch_nope/pause", None),
+    ("automation-create-every", "POST", "/api/experimental/automation",
+     {"name": "p", "sessionID": "@SID", "trigger": {"type": "every", "every": "1 hour"},
+      "action": {"type": "prompt", "prompt": "p"}}),
+    ("automation-create-at", "POST", "/api/experimental/automation",
+     {"name": "p", "sessionID": "@SID", "trigger": {"type": "at", "at": "in 10 minutes"},
+      "action": {"type": "prompt", "prompt": "p"}}),
+    ("automation-create-cron", "POST", "/api/experimental/automation",
+     {"name": "p", "sessionID": "@SID", "trigger": {"type": "cron", "cron": "*/5 * * * *"},
+      "action": {"type": "prompt", "prompt": "p"}}),
+    ("automation-create-badwhen", "POST", "/api/experimental/automation",
+     {"name": "p", "sessionID": "@SID", "trigger": {"type": "nonsense"},
+      "action": {"type": "prompt", "prompt": "p"}}),
+    ("automation-create-empty", "POST", "/api/experimental/automation", {}),
+    ("automation-list", "GET", "/api/experimental/automation", None),
+    ("automation-missing", "GET", "/api/experimental/automation/aut_nope", None),
+    ("automation-pause-missing", "POST", "/api/experimental/automation/aut_nope/pause", None),
+    ("blob-list", "GET", "/api/experimental/blob", None),
+    ("blob-missing", "GET", "/api/experimental/blob/blob_000000000000AAAAAAAAAAAAAA", None),
+    ("secret-list", "GET", "/api/experimental/secret", None),
+    ("flag-get", "GET", "/api/experimental/flag", None),
+    ("push-get", "GET", "/api/experimental/push", None),
+    ("push-settings", "PUT", "/api/experimental/push/settings", {"paused": False}),
+    ("machine-list", "GET", "/api/experimental/machine", None),
+    ("machine-link", "GET", "/api/experimental/machine/link", None),
+    ("space-sync-empty", "POST", "/api/experimental/space/sync",
+     {"spaces": [{"space": "pairprobe"}]}),
+    ("space-bad-name", "POST", "/api/experimental/space/sync",
+     {"spaces": [{"space": "bad name!"}]}),
+    ("skill-file-missing", "GET", "/api/experimental/skill/opencode/file/nope.txt", None),
+    ("job-list", "GET", "/api/experimental/job", None),
+    ("browser-tunnel", "GET", "/api/experimental/browser/tunnel", None),
+    ("generate-speech-empty", "POST", "/api/experimental/generate/speech", {}),
+    ("generate-video-empty", "POST", "/api/experimental/generate/video", {}),
+    ("generate-video-badid", "GET", "/api/experimental/generate/video/nope", None),
+    ("session-context-usage", "GET", "/api/experimental/session/@SID/context/usage", None),
+    ("session-context-raw", "GET", "/api/experimental/session/@SID/context/raw", None),
     ("artifact-create", "POST", "/api/experimental/artifacts",
      {"title": "t", "files": {"a.txt": "hi"}}),
     ("artifact-badid", "GET", "/api/experimental/artifacts/nope", None),
@@ -302,7 +333,7 @@ for name, method, path, body in [
     ("voice-object-model", "POST", "/api/experimental/voice/session",
      {"model": {"providerID": "x", "modelID": "y"}}),
     ("voice-string-transport", "POST", "/api/experimental/voice/session",
-     {"model": "gpt-live-1", "transport": "webrtc"}),
+     {"model": "gpt-live-1.1", "transport": "webrtc"}),
     ("voice-unknown-model", "POST", "/api/experimental/voice/session",
      {"model": "not-a-voice-model", "transport": {"type": "websocket"}}),
     ("client-mcp-no-name", "GET", "/api/experimental/client-mcp", None),

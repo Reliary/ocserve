@@ -127,7 +127,7 @@ artifact and installs it at the one stable path the unit executes,
 writing a receipt (`~/.local/share/ocserve/install-receipt`, with the SHA256)
 so the running file can be tied to an artifact. Rollback is the same command
 with the previous tag, **only to a release with the same schema version**: the
-schema is forward-only (currently v21) and a binary that finds an older
+schema is forward-only (currently v22) and a binary that finds an older
 `user_version` migrates it forward; there is no downgrade path. Before a
 release bump, take the `VACUUM INTO` backup. A failed probe leaves the new
 binary in place but exits non-zero, so the operator knows to restore `.prev`.

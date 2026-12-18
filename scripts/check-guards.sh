@@ -965,7 +965,7 @@ echo "== guard: v2-path queries carry allocation budgets (rule 33) =="
 # with no covering test file fails. Planted control: a fake
 # `SELECT * FROM session_inbox` line trips the column-scan tripwire through
 # the same grep.
-V2TABLES='session_inbox|instruction_blob|instruction_state|instruction_entry|credential|session_environment'
+V2TABLES='session_inbox|instruction_blob|instruction_state|instruction_entry|credential|session_environment|automation|blob_meta|env_secret|space|space_entry|space_change|push_device|push_settings|push_session_bell|push_device_session_bell|machine|session_skill'
 plant="crates/ocserve-store/src/__rule33_plant.rs"
 printf '%s\n' 'fn _plant() { let _ = "SELECT * FROM session_inbox"; }' > "$plant"
 v2star=$(grep -rnE "SELECT \* FROM ($V2TABLES)" crates/*/src 2>/dev/null \
@@ -2303,7 +2303,8 @@ echo "== guard: a declared query parameter is read by its handler (rule 70) =="
 # `?parentID=null&archived=false` returned ZERO sessions.
 QP_SPEC=crates/ocserve-core/assets/openapi/v2.json
 qp_out=$(python3 bench/openapi/check-query-params.py "$QP_SPEC" \
-  crates/ocserve-http/src/lib.rs crates/ocserve-http/src/v2.rs 2>&1)
+  crates/ocserve-http/src/lib.rs crates/ocserve-http/src/v2.rs \
+  crates/ocserve-http/src/v2_263/*.rs 2>&1)
 if [ $? -eq 0 ]; then
   echo "$qp_out" | tail -1
 else

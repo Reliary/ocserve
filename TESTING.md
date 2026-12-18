@@ -352,7 +352,7 @@ defect-filed waiver (blocker/major never waivable).
 
 - Local: fixture DB (20-session golden copy), recorded corpora, mock MCP servers, recorded
   provider streams. Real sessions never used as fixtures directly (import creates them).
-- CI: pinned runner class (latency gates need stable hardware), pinned freeze binary (v1 1.19.6 / v2 2.2.5),
+- CI: pinned runner class (latency gates need stable hardware), pinned freeze binary (v1 1.19.6 / v2 2.6.3),
   cache warmed before timing runs.
 - Test data hygiene: synthetic credentials only; recorded corpus scanned by the secret scanner
   (existing gitleaks pattern) before committing recordings.

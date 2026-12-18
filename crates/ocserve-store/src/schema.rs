@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 /// Bump when the schema changes; refuse to open mismatches with an actionable error
 /// (reliary8/stria pattern: schema.rs user_version gate).
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 
 const DDL: &str = "
 -- session metadata (no payloads)
@@ -251,31 +251,129 @@ CREATE TABLE session_goal (
     updated_at  INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX idx_goal_status ON session_goal(status);
-CREATE TABLE schedule (
+-- v22: automation replaces schedule (2.6.3 deleted /api/experimental/schedule).
+CREATE TABLE automation (
     id             TEXT PRIMARY KEY,
-    session_id     TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
-    name           TEXT NOT NULL DEFAULT '',
-    prompt         TEXT NOT NULL,
-    when_json      TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    project_id     TEXT NOT NULL DEFAULT 'global',
+    session_id     TEXT REFERENCES session(id) ON DELETE CASCADE,
+    directory      TEXT NOT NULL DEFAULT '',
+    trigger_json   TEXT NOT NULL,
     tz             TEXT NOT NULL DEFAULT '',
-    condition_json TEXT,
-    ends_json      TEXT,
+    action_json    TEXT NOT NULL,
+    expires_at     INTEGER,
+    timeout        TEXT,
+    state_json     TEXT,
     status         TEXT NOT NULL DEFAULT 'active',
     next_due_ms    INTEGER,
-    ends_at_ms     INTEGER,
-    remaining_runs INTEGER,
     run_count      INTEGER NOT NULL DEFAULT 0,
-    last_fired_at  INTEGER,
+    last_run_at    INTEGER,
     last_outcome   TEXT,
-    checks         INTEGER NOT NULL DEFAULT 0,
-    failures       INTEGER NOT NULL DEFAULT 0,
-    retry_at       INTEGER,
-    last_message_id TEXT,
+    last_output    TEXT,
+    running        INTEGER NOT NULL DEFAULT 0,
     time_created   INTEGER NOT NULL,
     time_updated   INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX idx_schedule_due ON schedule(status, next_due_ms);
-CREATE INDEX idx_schedule_session ON schedule(session_id, time_created);
+CREATE INDEX idx_automation_due ON automation(status, next_due_ms);
+CREATE INDEX idx_automation_session ON automation(session_id, time_created);
+
+-- experimental blob metadata (the bytes live in BlobStore; blob_object is the
+-- content store, blob_meta is the API's typed metadata).
+CREATE TABLE blob_meta (
+    id          TEXT PRIMARY KEY,
+    sha         TEXT NOT NULL,
+    session_id  TEXT,
+    mime        TEXT NOT NULL,
+    bytes       INTEGER NOT NULL,
+    name        TEXT,
+    metadata    TEXT,
+    time_created INTEGER NOT NULL,
+    time_updated INTEGER NOT NULL,
+    deleted_at  INTEGER
+) STRICT;
+CREATE INDEX idx_blob_meta_session ON blob_meta(session_id, time_created);
+CREATE INDEX idx_blob_meta_time ON blob_meta(time_created, id);
+
+CREATE TABLE env_secret (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    value        TEXT NOT NULL,
+    scope        TEXT NOT NULL,
+    project_id   TEXT,
+    time_created INTEGER NOT NULL,
+    time_updated INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX idx_env_secret_key ON env_secret(name, scope, COALESCE(project_id, ''));
+
+CREATE TABLE space (
+    name         TEXT PRIMARY KEY,
+    epoch        TEXT NOT NULL,
+    revision     INTEGER NOT NULL DEFAULT 0,
+    time_updated INTEGER NOT NULL
+) STRICT;
+CREATE TABLE space_entry (
+    space    TEXT NOT NULL REFERENCES space(name) ON DELETE CASCADE,
+    key      TEXT NOT NULL,
+    value    TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (space, key)
+) STRICT;
+CREATE TABLE space_change (
+    space    TEXT NOT NULL REFERENCES space(name) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    key      TEXT NOT NULL,
+    value    TEXT,
+    PRIMARY KEY (space, revision, key)
+) STRICT;
+
+CREATE TABLE push_settings (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    paused       INTEGER NOT NULL DEFAULT 0,
+    until        INTEGER,
+    time_updated INTEGER NOT NULL
+) STRICT;
+CREATE TABLE push_device (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    platform     TEXT NOT NULL,
+    callback_url TEXT NOT NULL,
+    public_key   TEXT NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    settings_json TEXT NOT NULL DEFAULT '{\"default\":\"all\"}',
+    paused       INTEGER NOT NULL DEFAULT 0,
+    time_created INTEGER NOT NULL,
+    time_updated INTEGER NOT NULL
+) STRICT;
+CREATE TABLE push_session_bell (
+    session_id TEXT PRIMARY KEY,
+    level      TEXT NOT NULL,
+    until      INTEGER,
+    time_updated INTEGER NOT NULL
+) STRICT;
+CREATE TABLE push_device_session_bell (
+    device_id  TEXT NOT NULL REFERENCES push_device(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    level      TEXT NOT NULL,
+    until      INTEGER,
+    time_updated INTEGER NOT NULL,
+    PRIMARY KEY (device_id, session_id)
+) STRICT;
+
+CREATE TABLE machine (
+    name         TEXT PRIMARY KEY,
+    join_token   TEXT NOT NULL,
+    reach_json   TEXT NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    time_created INTEGER NOT NULL,
+    time_updated INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE session_skill (
+    session_id   TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    skill_id     TEXT NOT NULL,
+    time_created INTEGER NOT NULL,
+    PRIMARY KEY (session_id, skill_id)
+) STRICT;
 
 -- legacy-delta sync state (dev bridge: legacy -> ocserve additive pulls;
 -- dropped relevance once the final migration lands — PLAN §17)
@@ -1108,6 +1206,286 @@ CREATE TABLE IF NOT EXISTS session_environment (
                         conn.execute_batch(
                             "ALTER TABLE session ADD COLUMN time_archived INTEGER;",
                         )?;
+                    }
+                }
+                21 => {
+                    // v21->v22 (v2 2.6.3): schedule -> automation plus the new
+                    // experimental families (blob meta, env secrets, spaces,
+                    // push, machines, session skills). Existing schedule rows
+                    // are CONVERTED (not dropped): prompt actions become
+                    // automation rows with their trigger/tz kept, status mapped
+                    // from active/paused/done. A schedule with a `when` that
+                    // has no automation equivalent (condition) still keeps its
+                    // trigger; conditions are not evaluated (D-AUTOMATION-COND).
+                    conn.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS automation (
+                        id             TEXT PRIMARY KEY,
+                        name           TEXT NOT NULL,
+                        project_id     TEXT NOT NULL DEFAULT 'global',
+                        session_id     TEXT REFERENCES session(id) ON DELETE CASCADE,
+                        directory      TEXT NOT NULL DEFAULT '',
+                        trigger_json   TEXT NOT NULL,
+                        tz             TEXT NOT NULL DEFAULT '',
+                        action_json    TEXT NOT NULL,
+                        expires_at     INTEGER,
+                        timeout        TEXT,
+                        state_json     TEXT,
+                        status         TEXT NOT NULL DEFAULT 'active',
+                        next_due_ms    INTEGER,
+                        run_count      INTEGER NOT NULL DEFAULT 0,
+                        last_run_at    INTEGER,
+                        last_outcome   TEXT,
+                        last_output    TEXT,
+                        running        INTEGER NOT NULL DEFAULT 0,
+                        time_created   INTEGER NOT NULL,
+                        time_updated   INTEGER NOT NULL
+                    ) STRICT;
+                    CREATE INDEX IF NOT EXISTS idx_automation_due
+                        ON automation(status, next_due_ms);
+                    CREATE INDEX IF NOT EXISTS idx_automation_session
+                        ON automation(session_id, time_created);
+                    CREATE TABLE IF NOT EXISTS blob_meta (
+                        id          TEXT PRIMARY KEY,
+                        sha         TEXT NOT NULL,
+                        session_id  TEXT,
+                        mime        TEXT NOT NULL,
+                        bytes       INTEGER NOT NULL,
+                        name        TEXT,
+                        metadata    TEXT,
+                        time_created INTEGER NOT NULL,
+                        time_updated INTEGER NOT NULL,
+                        deleted_at  INTEGER
+                    ) STRICT;
+                    CREATE INDEX IF NOT EXISTS idx_blob_meta_session
+                        ON blob_meta(session_id, time_created);
+                    CREATE INDEX IF NOT EXISTS idx_blob_meta_time
+                        ON blob_meta(time_created, id);
+                    CREATE TABLE IF NOT EXISTS env_secret (
+                        id           TEXT PRIMARY KEY,
+                        name         TEXT NOT NULL,
+                        value        TEXT NOT NULL,
+                        scope        TEXT NOT NULL,
+                        project_id   TEXT,
+                        time_created INTEGER NOT NULL,
+                        time_updated INTEGER NOT NULL
+                    ) STRICT;
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_env_secret_key
+                        ON env_secret(name, scope, COALESCE(project_id, ''));
+                    CREATE TABLE IF NOT EXISTS space (
+                        name         TEXT PRIMARY KEY,
+                        epoch        TEXT NOT NULL,
+                        revision     INTEGER NOT NULL DEFAULT 0,
+                        time_updated INTEGER NOT NULL
+                    ) STRICT;
+                    CREATE TABLE IF NOT EXISTS space_entry (
+                        space    TEXT NOT NULL REFERENCES space(name) ON DELETE CASCADE,
+                        key      TEXT NOT NULL,
+                        value    TEXT NOT NULL,
+                        revision INTEGER NOT NULL,
+                        PRIMARY KEY (space, key)
+                    ) STRICT;
+                    CREATE TABLE IF NOT EXISTS space_change (
+                        space    TEXT NOT NULL REFERENCES space(name) ON DELETE CASCADE,
+                        revision INTEGER NOT NULL,
+                        key      TEXT NOT NULL,
+                        value    TEXT,
+                        PRIMARY KEY (space, revision, key)
+                    ) STRICT;
+                    CREATE TABLE IF NOT EXISTS push_settings (
+                        id           INTEGER PRIMARY KEY CHECK (id = 1),
+                        paused       INTEGER NOT NULL DEFAULT 0,
+                        until        INTEGER,
+                        time_updated INTEGER NOT NULL
+                    ) STRICT;
+                    CREATE TABLE IF NOT EXISTS push_device (
+                        id           TEXT PRIMARY KEY,
+                        name         TEXT NOT NULL,
+                        platform     TEXT NOT NULL,
+                        callback_url TEXT NOT NULL,
+                        public_key   TEXT NOT NULL,
+                        expires_at   INTEGER NOT NULL,
+                        settings_json TEXT NOT NULL DEFAULT '{\"default\":\"all\"}',
+                        paused       INTEGER NOT NULL DEFAULT 0,
+                        time_created INTEGER NOT NULL,
+                        time_updated INTEGER NOT NULL
+                    ) STRICT;
+                    CREATE TABLE IF NOT EXISTS push_session_bell (
+                        session_id TEXT PRIMARY KEY,
+                        level      TEXT NOT NULL,
+                        until      INTEGER,
+                        time_updated INTEGER NOT NULL
+                    ) STRICT;
+                    CREATE TABLE IF NOT EXISTS push_device_session_bell (
+                        device_id  TEXT NOT NULL REFERENCES push_device(id) ON DELETE CASCADE,
+                        session_id TEXT NOT NULL,
+                        level      TEXT NOT NULL,
+                        until      INTEGER,
+                        time_updated INTEGER NOT NULL,
+                        PRIMARY KEY (device_id, session_id)
+                    ) STRICT;
+                    CREATE TABLE IF NOT EXISTS machine (
+                        name         TEXT PRIMARY KEY,
+                        join_token   TEXT NOT NULL,
+                        reach_json   TEXT NOT NULL,
+                        expires_at   INTEGER NOT NULL,
+                        time_created INTEGER NOT NULL,
+                        time_updated INTEGER NOT NULL
+                    ) STRICT;
+                    CREATE TABLE IF NOT EXISTS session_skill (
+                        session_id   TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                        skill_id     TEXT NOT NULL,
+                        time_created INTEGER NOT NULL,
+                        PRIMARY KEY (session_id, skill_id)
+                    ) STRICT;",
+                    )?;
+                    // Convert legacy schedule rows when the old table is present.
+                    let has_sched: bool = conn
+                        .query_row(
+                            "SELECT count(*) > 0 FROM sqlite_master WHERE type='table' AND name='schedule'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if has_sched {
+                        let now: i64 = crate::now_ms();
+                        let mut sel = conn.prepare(
+                            "SELECT id, session_id, name, prompt, when_json, tz, status, \
+                                    next_due_ms, run_count, last_fired_at, last_outcome, \
+                                    time_created, time_updated, condition_json, \
+                                    last_message_id FROM schedule",
+                        )?;
+                        type LegacyScheduleRow = (
+                            String,
+                            String,
+                            String,
+                            String,
+                            String,
+                            String,
+                            String,
+                            Option<i64>,
+                            i64,
+                            Option<i64>,
+                            Option<String>,
+                            i64,
+                            i64,
+                            Option<String>,
+                            Option<String>,
+                        );
+                        let rows: Vec<LegacyScheduleRow> = sel
+                            .query_map([], |x| {
+                                Ok((
+                                    x.get(0)?,
+                                    x.get(1)?,
+                                    x.get(2)?,
+                                    x.get(3)?,
+                                    x.get(4)?,
+                                    x.get(5)?,
+                                    x.get(6)?,
+                                    x.get(7)?,
+                                    x.get(8)?,
+                                    x.get(9)?,
+                                    x.get(10)?,
+                                    x.get(11)?,
+                                    x.get(12)?,
+                                    x.get(13)?,
+                                    x.get(14)?,
+                                ))
+                            })?
+                            .filter_map(|r| r.ok())
+                            .collect();
+                        for r in rows {
+                            let (
+                                id,
+                                sid,
+                                name,
+                                prompt,
+                                when,
+                                tz,
+                                status,
+                                next_due,
+                                runs,
+                                fired,
+                                outcome,
+                                created,
+                                updated,
+                                _cond,
+                                _lmid,
+                            ) = r;
+                            // schedule `when` is already tagged (at/every/cron); an
+                            // untagged `in` (legacy client) becomes an `at` instant.
+                            let trigger: serde_json::Value = serde_json::from_str(&when)
+                                .unwrap_or_else(
+                                    |_| serde_json::json!({"type":"at","at":"in 1 hour"}),
+                                );
+                            let trigger = if trigger.get("type").is_none() {
+                                if let Some(s) = trigger.get("in").and_then(|v| v.as_str()) {
+                                    serde_json::json!({"type":"at","at":format!("in {s}")})
+                                } else if let Some(s) =
+                                    trigger.get("every").and_then(|v| v.as_str())
+                                {
+                                    serde_json::json!({"type":"every","every":s})
+                                } else if let Some(s) = trigger.get("cron").and_then(|v| v.as_str())
+                                {
+                                    serde_json::json!({"type":"cron","cron":s})
+                                } else if let Some(s) = trigger.get("at").and_then(|v| v.as_str()) {
+                                    serde_json::json!({"type":"at","at":s})
+                                } else {
+                                    trigger
+                                }
+                            } else {
+                                trigger
+                            };
+                            let action = serde_json::json!({
+                                "type":"prompt","prompt":prompt,"to":{"session":sid}
+                            });
+                            let project_id: String = conn
+                                .query_row(
+                                    "SELECT project_id FROM session WHERE id = ?1",
+                                    [&sid],
+                                    |x| x.get(0),
+                                )
+                                .unwrap_or_else(|_| "global".to_string());
+                            let directory: String = conn
+                                .query_row(
+                                    "SELECT directory FROM session WHERE id = ?1",
+                                    [&sid],
+                                    |x| x.get(0),
+                                )
+                                .unwrap_or_default();
+                            let outcome_v2 = match outcome.as_deref() {
+                                Some("fired") => Some("fired"),
+                                Some("late") => Some("late"),
+                                Some("skipped") => Some("skipped"),
+                                Some("failed") => Some("failed"),
+                                _ => None,
+                            };
+                            let _ = (&prompt, &when, &_cond, &_lmid, &now);
+                            conn.execute(
+                                "INSERT OR REPLACE INTO automation \
+                                 (id, name, project_id, session_id, directory, trigger_json, tz, \
+                                  action_json, status, next_due_ms, run_count, last_run_at, \
+                                  last_outcome, running, time_created, time_updated) \
+                                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15)",
+                                rusqlite::params![
+                                    id,
+                                    name,
+                                    project_id,
+                                    sid,
+                                    directory,
+                                    trigger.to_string(),
+                                    tz,
+                                    action.to_string(),
+                                    status,
+                                    next_due,
+                                    runs,
+                                    fired,
+                                    outcome_v2,
+                                    created,
+                                    updated,
+                                ],
+                            )?;
+                        }
+                        conn.execute_batch("DROP TABLE schedule;")?;
                     }
                 }
                 other => {

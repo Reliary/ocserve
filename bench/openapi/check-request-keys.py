@@ -157,11 +157,11 @@ def main() -> int:
         src = Path(sys.argv[3])
     else:
         src = Path(sys.argv[2])
-    files = sorted(src.glob("*.rs"))
+    files = sorted(src.rglob("*.rs"))
     viol = []
     for f in files:
         for v in check(f.read_text(), allowed):
-            viol.append(f"{f.name}::{v}")
+            viol.append(f"{f.relative_to(src)}::{v}")
     if viol:
         print("request-key contract violations (rule 20):")
         for v in viol:

@@ -85,6 +85,51 @@ pub fn ascending_tail() -> String {
     format!("{time}{tail}")
 }
 
+/// Generic upstream-style prefixed id (`<prefix>_` + 26-char time/hash tail).
+pub fn prefixed_id(prefix: &str) -> String {
+    let ms = now_ms();
+    let nonce: Vec<u8> = std::iter::repeat_with(rand_byte).take(8).collect();
+    format!("{prefix}_{}", encode(ms, &nonce[..8]))
+}
+
+/// Blob id per the v2 contract: `blob_` + 12 hex + 14 base62 (21-char tail).
+pub fn blob_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let ms = now_ms();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut h = Sha256::new();
+    h.update(ms.to_le_bytes());
+    h.update(seq.to_le_bytes());
+    h.update([rand_byte()]);
+    let digest = hex::encode(h.finalize());
+    let hex12 = &digest[..12];
+    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let tail: String = (0..14)
+        .map(|_| CHARS[rand_byte() as usize % 62] as char)
+        .collect();
+    format!("blob_{hex12}{tail}")
+}
+
+/// Lowercase canonical UUIDv4 (push device ids; `Push.DeviceID`).
+pub fn uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    for b in &mut bytes {
+        *b = rand_byte();
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let h = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    format!(
+        "{}-{}-{}-{}-{}",
+        h(&bytes[0..4]),
+        h(&bytes[4..6]),
+        h(&bytes[6..8]),
+        h(&bytes[8..10]),
+        h(&bytes[10..16])
+    )
+}
+
 pub fn evt_id() -> String {
     let ms = now_ms();
     let nonce: Vec<u8> = std::iter::repeat_with(rand_byte).take(8).collect();

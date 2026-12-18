@@ -25,14 +25,14 @@ pub use ocserve_llm::FREEZE_VERSION as TAG;
 pub const SPEC_JSON: &str = include_str!("../assets/openapi/v1.json");
 
 /// Reference pin for the v2 line (see `V2-PLAN.md` D3).
-pub const V2_TAG: &str = "2.2.5";
+pub const V2_TAG: &str = "2.6.3";
 
-/// The regenerated 2.0.28 OpenAPI document. Unlike the v1 asset this is NOT a
+/// The regenerated v2 OpenAPI document (currently 2.6.3). Unlike the v1 asset this is NOT a
 /// verbatim upstream file: the checked-in `packages/protocol/openapi.json` is
 /// stale (2026-10-13: 136 ops vendored vs 140 declared), so this asset is the
 /// output of upstream's own pipeline (`OpenApi.fromApi(ClientApi)` + the
 /// content-addressed stabilize step) run against the PUBLISHED npm tarballs
-/// `@opencode/protocol@2.0.28` + `@opencode/schema@2.0.28`. Regenerate with
-/// `scripts/extract-spec.sh 2.0.28 --regen` (proven byte-reproducible
-/// 2026-10-16: 118 paths / 142 ops / 303 schemas).
+/// for the pinned tag (`@opencode/protocol@2.6.3` + `@opencode/schema@2.6.3`).
+/// Regenerate with `scripts/extract-spec.sh <tag> --regen` (2.6.3: 175 paths /
+/// 217 ops / 689 schemas).
 pub const SPEC_V2_JSON: &str = include_str!("../assets/openapi/v2.json");

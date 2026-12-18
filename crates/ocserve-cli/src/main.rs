@@ -1216,8 +1216,8 @@ async fn serve(
     ocserve_http::close_orphaned_executions(&state);
     let app = ocserve_http::router(state.clone());
 
-    // Scheduled session wake-ups: the runner re-reads the config flag each
-    // pass, so enabling `experimental.schedules` needs no restart. It admits
+    // Automation wake-ups: the runner re-reads the automation table each
+    // pass, so creating/pausing an automation needs no restart. It admits
     // into the session inbox and wakes the coordinator, so it can never run
     // concurrently with a user turn.
     ocserve_http::scheduler::spawn(state.clone());
@@ -1579,7 +1579,7 @@ async fn doctor(
             && let Ok(rows) = ocserve_store::schedule_summary(&db)
         {
             if rows.is_empty() {
-                println!("  schedules:       none");
+                println!("  automations:     none");
             } else {
                 for row in rows {
                     let (id, sid, status, due, runs) = (
@@ -1600,7 +1600,7 @@ async fn doctor(
                         })
                         .unwrap_or_else(|| "no next slot".to_string());
                     println!(
-                        "  schedule:        {id}  {status}  due {when}  runs={runs}  session={sid}"
+                        "  automation:      {id}  {status}  due {when}  runs={runs}  session={sid}"
                     );
                 }
             }
