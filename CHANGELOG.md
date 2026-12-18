@@ -1,12 +1,28 @@
 # Changelog
 
 All notable changes to ocserve. The wire contract targets the frozen opencode
-1.19.6 release and the v2 surface used by the 2.2.5 client; anything that differs is a
+1.19.6 release and the v2 surface used by the 2.6.3 client; anything that differs is a
 named `D-*` row in the ledger at `PLAN.md` section 18.
 
 ## Unreleased
 
 ### Added
+- The v2 contract now tracks `@opencode/cli@2.6.3` (217 operations, +48 net):
+  the full 2.6.3 surface is bound and `OCSERVE_V2` gates the 171 operations
+  absent from the frozen v1 contract. `experimental.schedule.*` was deleted
+  upstream and is replaced by `experimental.automation.*` (at/every/cron/event
+  triggers; prompt/shell/code actions; a runner on the shared admission path;
+  legacy schedule rows converted at schema v22 — `D-AUTOMATION-CODE`,
+  `D-AUTOMATION-EVENT`, `D-AUTOMATION-COND`). New families: durable `blob`
+  store, `env_secret`, `push` devices/settings/bells, `machine` registry,
+  `space` sync/write, `flag`, `location/scratch`, skill file reads, session
+  `asset`/`context` projections, `job` list/cancel, MCP app calls, speech /
+  transcription / video generation refusals, and the 2.6.3 voice model
+  catalog. Service-bound behaviour names its divergence in `PLAN.md` §18
+  instead of fabricating success. (`D-PUSH-DELIVERY`, `D-MACHINE-REMOTE`,
+  `D-SPACE-REMOTE`, `D-JOB-SCOPE`, `D-CONTEXT-USAGE-PROJECTION`,
+  `D-SKILL-FILE`, `D-MCP-APPS-RESOURCE`, `D-GENERATE-MEDIA`.) The embedded v2
+  web pack stays at the browser-verified 2.2.5 bundle (`D-UI-BUNDLE-SKEW-V2`).
 - Active API keys from OpenCode 2.x's shared credential database are read as
   the lowest-precedence auth source (bounded 256 rows / 16 KiB values,
   dedicated read-only opener, absent≠unreadable with

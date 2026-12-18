@@ -21,7 +21,17 @@ PORT="${OCSERVE_V2UI_PORT:-5121}"
 DATA="$(mktemp -d /tmp/ocserve-v2cli.XXXXXX)"
 LOG="$DATA/serve.log"
 OCSERVE_BIN="${OCSERVE_BIN:-$PWD/target/release/ocserve}"
-V2CLI="${V2_CLI:-/var/tmp/ocserve-scratch/ocli/node_modules/@opencode/cli-linux-x64/bin/opencode}"
+V2_TAG="$(sed -n 's/.*pub const V2_TAG: *&str = "\([^"]*\)".*/\1/p' crates/ocserve-core/src/spec.rs | head -1)"
+V2CLI="${V2_CLI:-}"
+if [ -z "$V2CLI" ]; then
+  if [ -x "/var/tmp/ocserve-bump-$V2_TAG/cli/package/bin/opencode" ]; then
+    V2CLI="/var/tmp/ocserve-bump-$V2_TAG/cli/package/bin/opencode"
+  elif [ -x "/var/tmp/ocserve-v2probe-263/cli/package/bin/opencode" ] && [ "$V2_TAG" = "2.6.3" ]; then
+    V2CLI="/var/tmp/ocserve-v2probe-263/cli/package/bin/opencode"
+  else
+    V2CLI="/var/tmp/ocserve-scratch/ocli/node_modules/@opencode/cli-linux-x64/bin/opencode"
+  fi
+fi
 
 cleanup() {
   [ -n "${PID:-}" ] && kill -- -"$PID" 2>/dev/null

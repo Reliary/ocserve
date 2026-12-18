@@ -438,7 +438,7 @@ pub const CONTRACT: &[Var] = &[
         "OCSERVE_V2",
         "off",
         "1 enables",
-        "The 123 v2-only operations (opencode 2 engine and routes).",
+        "The 171 v2-only operations (opencode 2 engine and routes).",
     ),
     op(
         "Config, sync and platform",

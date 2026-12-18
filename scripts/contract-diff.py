@@ -32,7 +32,7 @@ has a V2-PLAN phase assignment in the ASSIGNED map below), and the vendored v2
 asset matches a fresh regen (stale-asset detector — the checked-in upstream
 file already drifted 136-vs-140 once). Exit 1 otherwise. Prints the table.
 
-The hand-computed calibration (V2-PLAN §1, verified 2026-10-13/16):
+The hand-computed calibration at the 2.0.28 pin (V2-PLAN §1, verified 2026-10-13/16):
   regen 118 paths / 142 ops; shared /api paths 40; differing shared 31;
   differing write bodies 7; true same-name field-type collisions 0.
 If this script disagrees, the script is wrong until proven otherwise.
@@ -152,8 +152,11 @@ def scalar_collisions(a, b, path="", acc=None):
                          or "oneOf" in a or "oneOf" in b)):
             acc.append((path or "(root)", f"type:{ta}", f"type:{tb}"))
             return acc
+        # `type` may itself be a schema object (an upgraded upstream
+        # contract can express nullable via {"type": {...}}); only a pair of
+        # plain strings can be compared as a structural collision here.
         ka, kb = a.get("type"), b.get("type")
-        if ka and kb and ka != kb and not (
+        if isinstance(ka, str) and isinstance(kb, str) and ka != kb and not (
                 {ka, kb} <= {"object"} or "anyOf" in a or "anyOf" in b):
             pass  # handled below via member walk
         for k in set(a) & set(b):
@@ -266,6 +269,21 @@ def main():
         v2doc["paths"]["/api/fake-planted"] = {
             "get": {"operationId": "fake.planted",
                     "responses": {"200": {"description": "x"}}}}
+        # Plant an unhashable `type` (object-valued) — the 2.6.3 crash shape:
+        # the differ must classify it without raising TypeError.
+        v2u = copy.deepcopy(v2doc)
+        p_u = "/api/agent"
+        v2u["paths"][p_u]["get"]["responses"]["200"]["content"][
+            "application/json"]["schema"] = {
+                "type": "object",
+                "properties": {"n": {"type": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}}
+        unhashable_ok = False
+        try:
+            classify(copy.deepcopy(v1doc), v2u)
+            unhashable_ok = True
+        except TypeError as exc:
+            print(f"selftest FAIL: unhashable type raised {exc}", file=sys.stderr)
+        assert unhashable_ok, "unhashable object-valued type crashed the differ"
         # Plant a fake conflict: must classify conflict.
         v1c, v2c = copy.deepcopy(v1doc), copy.deepcopy(v2doc)
         p = "/api/agent"
@@ -315,8 +333,8 @@ def main():
     # Calibration: warn (not fail) if counts drift from hand-verified numbers —
     # drift means re-verify by hand, per V2-PLAN A6.
     n_v2 = len(ops_of(v2doc))
-    if n_v2 != 142:
-        print(f"NOTE: v2 op count {n_v2} != calibrated 142 — re-verify by hand (A6)")
+    if n_v2 != 217:
+        print(f"NOTE: v2 op count {n_v2} != calibrated 217 (2.6.3) — re-verify by hand (A6)")
     if fails:
         print("FAIL: " + "; ".join(fails))
         return 1

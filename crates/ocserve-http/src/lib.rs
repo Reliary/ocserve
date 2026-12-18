@@ -312,6 +312,7 @@ pub mod scheduler;
 pub mod tui;
 pub mod ui;
 pub mod v2;
+pub mod v2_263;
 pub mod vcs;
 pub mod websearch;
 
@@ -6745,21 +6746,171 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/experimental/client-mcp/token",
             axum::routing::post(v2::client_mcp_token),
         )
+        // 2.6.3: schedule was deleted upstream; automation replaces it and
+        // the 54 new families follow (v2_263).
         .route(
-            "/api/experimental/schedule",
-            get(v2::schedule_list).post(v2::schedule_create),
+            "/api/experimental/automation",
+            get(v2_263::automation_list).post(v2_263::automation_create),
         )
         .route(
-            "/api/experimental/schedule/{scheduleID}",
-            get(v2::schedule_get).delete(v2::schedule_delete),
+            "/api/experimental/automation/{automationID}",
+            get(v2_263::automation_get)
+                .patch(v2_263::automation_update)
+                .delete(v2_263::automation_delete),
         )
         .route(
-            "/api/experimental/schedule/{scheduleID}/pause",
-            axum::routing::post(v2::schedule_pause),
+            "/api/experimental/automation/{automationID}/pause",
+            axum::routing::post(v2_263::automation_pause),
         )
         .route(
-            "/api/experimental/schedule/{scheduleID}/resume",
-            axum::routing::post(v2::schedule_resume),
+            "/api/experimental/automation/{automationID}/resume",
+            axum::routing::post(v2_263::automation_resume),
+        )
+        .route(
+            "/api/experimental/automation/{automationID}/run",
+            axum::routing::post(v2_263::automation_run),
+        )
+        .route(
+            "/api/experimental/blob",
+            get(v2_263::blob_list).post(v2_263::blob_create),
+        )
+        .route(
+            "/api/experimental/blob/{blobID}",
+            get(v2_263::blob_get)
+                .patch(v2_263::blob_update)
+                .delete(v2_263::blob_delete),
+        )
+        .route(
+            "/api/experimental/blob/{blobID}/content",
+            get(v2_263::blob_content),
+        )
+        .route(
+            "/api/experimental/secret",
+            get(v2_263::secret_list)
+                .put(v2_263::secret_put)
+                .delete(v2_263::secret_delete),
+        )
+        .route("/api/experimental/flag", get(v2_263::flag_get))
+        .route(
+            "/api/experimental/location/scratch",
+            axum::routing::post(v2_263::location_scratch),
+        )
+        .route(
+            "/api/experimental/browser/tunnel",
+            get(v2_263::browser_tunnel),
+        )
+        .route("/api/experimental/push", get(v2_263::push_get))
+        .route(
+            "/api/experimental/push/settings",
+            axum::routing::put(v2_263::push_settings_put),
+        )
+        .route(
+            "/api/experimental/push/session/{sessionID}",
+            axum::routing::put(v2_263::push_session_put).delete(v2_263::push_session_delete),
+        )
+        .route(
+            "/api/experimental/push/device/{deviceID}",
+            axum::routing::put(v2_263::push_device_put)
+                .patch(v2_263::push_device_patch)
+                .delete(v2_263::push_device_delete),
+        )
+        .route(
+            "/api/experimental/push/device/{deviceID}/session/{sessionID}",
+            axum::routing::put(v2_263::push_device_session_put)
+                .delete(v2_263::push_device_session_delete),
+        )
+        .route(
+            "/api/experimental/machine",
+            get(v2_263::machine_list).post(v2_263::machine_create),
+        )
+        .route(
+            "/api/experimental/machine/{name}",
+            axum::routing::delete(v2_263::machine_delete),
+        )
+        .route(
+            "/api/experimental/machine/{name}/update",
+            axum::routing::post(v2_263::machine_update),
+        )
+        .route(
+            "/api/experimental/machine/link",
+            get(v2_263::machine_link_get),
+        )
+        .route(
+            "/api/experimental/machine/file/list",
+            get(v2_263::machine_file_list),
+        )
+        .route(
+            "/api/experimental/machine/file/read",
+            get(v2_263::machine_file_read),
+        )
+        .route(
+            "/api/experimental/machine/file/ticket",
+            axum::routing::post(v2_263::machine_file_ticket),
+        )
+        .route(
+            "/api/experimental/space/sync",
+            axum::routing::post(v2_263::space_sync),
+        )
+        .route(
+            "/api/experimental/space/write",
+            axum::routing::post(v2_263::space_write),
+        )
+        .route(
+            "/api/experimental/space/reset",
+            axum::routing::post(v2_263::space_reset),
+        )
+        .route(
+            "/api/experimental/space/subscribe",
+            axum::routing::post(v2_263::space_subscribe),
+        )
+        .route(
+            "/api/experimental/space/unsubscribe",
+            axum::routing::post(v2_263::space_unsubscribe),
+        )
+        .route(
+            "/api/experimental/session/{sessionID}/asset",
+            get(v2_263::session_asset_list),
+        )
+        .route(
+            "/api/experimental/session/{sessionID}/context/usage",
+            get(v2_263::session_context_usage),
+        )
+        .route(
+            "/api/experimental/session/{sessionID}/context/raw",
+            get(v2_263::session_context_raw),
+        )
+        .route(
+            "/api/experimental/skill/{skillID}/file/{*path}",
+            get(v2_263::skill_file),
+        )
+        .route("/api/experimental/job", get(v2_263::job_list))
+        .route(
+            "/api/experimental/job/{id}/cancel",
+            axum::routing::post(v2_263::job_cancel),
+        )
+        .route(
+            "/api/experimental/mcp/{server}/app/call",
+            axum::routing::post(v2_263::mcp_app_call),
+        )
+        .route(
+            "/api/experimental/mcp/{server}/app/resource",
+            axum::routing::post(v2_263::mcp_app_resource),
+        )
+        .route(
+            "/api/experimental/generate/speech",
+            axum::routing::post(v2_263::generate_speech_api),
+        )
+        .route(
+            "/api/experimental/generate/transcription",
+            axum::routing::post(v2_263::generate_transcription_api),
+        )
+        .route(
+            "/api/experimental/generate/video",
+            axum::routing::post(v2_263::generate_video_api),
+        )
+        .route(
+            "/api/experimental/generate/video/{id}",
+            get(v2_263::generate_video_get),
         )
         .route(
             "/api/experimental/artifacts",

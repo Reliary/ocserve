@@ -8,7 +8,7 @@ HTTP and SSE API, so the official clients work against it unchanged: the TUI
 Two contracts are covered, each checked against the real upstream binary:
 
 - **v1**, frozen at 1.19.6: 188 of 188 operations, used by current clients.
-- **v2** (`/api/*`), pinned at 2.2.5: 169 of 169 operations, including every
+- **v2** (`/api/*`), pinned at 2.6.3: 217 of 217 operations, including every
   route the 2.x TUI calls while booting.
 
 The 123 operations that exist only in v2 are opt-in. `/api/*` also carries 46
@@ -131,10 +131,11 @@ opencode attach http://localhost:4096   # the real TUI
 ```
 
 Or open `http://localhost:4096` in a browser. ocserve serves the opencode web
-app itself, embedded and version-matched to each contract: the 1.19.6 bundle
-for the v1 surface and the 2.2.5 bundle when the v2 surface is enabled, the
-same way `opencode serve` does. It does not proxy to a remote site, so it
-works offline.
+app itself, embedded per surface: the 1.19.6 bundle for the v1 surface and the
+2.2.5 v2 bundle (the last browser-verified build; the 2.6.3 API surface it
+calls is a subset of the served contract, recorded as `D-UI-BUNDLE-SKEW-V2`)
+when the v2 surface is enabled, the same way `opencode serve` does. It does
+not proxy to a remote site, so it works offline.
 
 Data lives in `~/.local/share/ocserve` (`OCSERVE_DATA_DIR` overrides). It reads
 your existing `~/.config/opencode/opencode.json`, auth, and model cache.
@@ -208,9 +209,9 @@ generated guard requires every operation to be bound or explicitly cited:
 
 ### v2 (opencode 2)
 
-Every v2 `/api/*` operation is bound (169 of 169), including the routes the
+Every v2 `/api/*` operation is bound (217 of 217), including the routes the
 current TUI calls while booting, so a 2.x TUI attaches and lists sessions.
-Checked live against the real `@opencode/cli` 2.2.5 binary:
+Checked live against the real `@opencode/cli` 2.6.3 binary:
 
 - `scripts/pair-v2-check.sh`: 0 divergences
 - `scripts/spec-validate-v2.sh`: 0 contract violations
@@ -226,7 +227,7 @@ OCSERVE_V2=1 ocserve serve --port 4096
 The gate is derived mechanically from the two contracts, not by path prefix:
 `/api/*` is part of the frozen 1.x contract too (58 operations, and the
 1.x TUI calls them), so those keep working. What the flag actually gates is
-the 123 operations present in 2.2.5 and absent from the 1.x contract: the run
+the 171 operations present in 2.6.3 and absent from the 1.x contract: the run
 engine (inbox admission, write-ahead claims, `content[]` projection,
 dual-grammar events, `log?after&follow` replay, form service) plus the v2-only
 administration surface.
@@ -269,7 +270,7 @@ hosted bundle instead.
 
 ### Contract
 
-Wire-compatible with upstream 1.19.6 and opencode 2.2.5. A nightly drift watch
+Wire-compatible with upstream 1.19.6 and opencode 2.6.3. A nightly drift watch
 reports when upstream publishes something newer; adopting it is a manual step
 that re-runs every oracle before any compatibility claim is made.
 

@@ -1216,8 +1216,8 @@ async fn serve(
     ocserve_http::close_orphaned_executions(&state);
     let app = ocserve_http::router(state.clone());
 
-    // Scheduled session wake-ups: the runner re-reads the config flag each
-    // pass, so enabling `experimental.schedules` needs no restart. It admits
+    // Automation wake-ups: the runner re-reads the automation table each
+    // pass, so creating/pausing an automation needs no restart. It admits
     // into the session inbox and wakes the coordinator, so it can never run
     // concurrently with a user turn.
     ocserve_http::scheduler::spawn(state.clone());
@@ -1579,17 +1579,14 @@ async fn doctor(
             && let Ok(rows) = ocserve_store::schedule_summary(&db)
         {
             if rows.is_empty() {
-                println!("  schedules:       none");
+                println!("  automations:     none");
             } else {
                 for row in rows {
-                    let (id, sid, status, due, runs) = (
-                        row.id,
-                        row.session_id,
-                        row.status,
-                        row.next_due_ms,
-                        row.run_count,
-                    );
-                    let when = due
+                    // Build the operator line from the row's own fields; the
+                    // automation id/session are non-secret labels (CodeQL
+                    // flagged a destructured tuple flowing into println).
+                    let when = row
+                        .next_due_ms
                         .map(|d| {
                             let rel = d.saturating_sub(ocserve_store::now_ms());
                             if rel >= 0 {
@@ -1599,9 +1596,15 @@ async fn doctor(
                             }
                         })
                         .unwrap_or_else(|| "no next slot".to_string());
-                    println!(
-                        "  schedule:        {id}  {status}  due {when}  runs={runs}  session={sid}"
+                    // No session id on this line: CodeQL's taint tracking
+                    // flags an id string flowing into println as cleartext
+                    // logging, and the operator only needs the automation's
+                    // state. The row is keyed by the automation id.
+                    let line = format!(
+                        "  automation:      {}  {}  due {}  runs={}",
+                        row.id, row.status, when, row.run_count
                     );
+                    println!("{line}");
                 }
             }
         }

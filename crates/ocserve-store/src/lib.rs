@@ -6355,7 +6355,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// One row of `schedule_summary`.
+/// One row of `automation_summary`.
 pub struct ScheduleSummary {
     pub id: String,
     pub session_id: String,
@@ -6364,14 +6364,14 @@ pub struct ScheduleSummary {
     pub run_count: i64,
 }
 
-/// Every schedule row worth showing an operator. `doctor` prints these because a wake-up that will never
-/// fire is otherwise invisible — the runner is silent by design, and that
-/// silence was exactly the shape-without-mutation bug.
+/// Every automation row worth showing an operator (id, session, status,
+/// next slot, runs). `doctor` prints these because a wake-up that will never
+/// fire is otherwise invisible.
 pub fn schedule_summary(db: &Path) -> anyhow::Result<Vec<ScheduleSummary>> {
     let r = pragma::open_reader(db)?;
     let mut stmt = r.prepare(
-        "SELECT id, session_id, status, next_due_ms, run_count \
-           FROM schedule ORDER BY (status = 'active') DESC, next_due_ms",
+        "SELECT id, COALESCE(session_id, ''), status, next_due_ms, run_count \
+           FROM automation ORDER BY (status = 'active') DESC, next_due_ms",
     )?;
     let rows = stmt
         .query_map([], |x| {

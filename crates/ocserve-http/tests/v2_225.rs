@@ -43,22 +43,6 @@ async fn json(r: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
 }
 
-/// Create a real session (the schedule table has an FK to `session`).
-async fn new_session(app: &axum::Router) -> String {
-    let r = req(
-        app,
-        "POST",
-        "/session",
-        Some(serde_json::json!({"title": "t"})),
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::OK);
-    json(r).await["id"]
-        .as_str()
-        .expect("session id")
-        .to_string()
-}
-
 #[tokio::test]
 async fn usage_limits_matches_the_live_reference() {
     // Live 2.2.5 with no workspace auth: {"location":{…},"data":null}.
@@ -76,7 +60,7 @@ async fn voice_models_lists_the_four_builtin_models() {
     assert_eq!(r.status(), StatusCode::OK);
     let v = json(r).await;
     let models = v["data"]["models"].as_array().expect("models");
-    assert_eq!(models.len(), 4, "{v}");
+    assert_eq!(models.len(), 10, "2.6.3 catalog: {v}");
     assert!(models.iter().all(|m| m["available"] == false));
 }
 
@@ -284,195 +268,6 @@ async fn heap_dump_answers_a_contract_valid_200_with_a_real_file() {
 }
 
 #[tokio::test]
-async fn schedules_decode_before_the_feature_gate() {
-    // Probed 2.2.5 ordering: query/body decode -> session existence -> gate.
-    // A malformed sessionID is a 400 and an unknown one a 404 even with the
-    // flag off; only a well-formed request sees ForbiddenError.
-    let r = req(&app(), "GET", "/api/experimental/schedule", None).await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "missing sessionID");
-    assert_eq!(json(r).await["kind"], "Query");
-
-    let r = req(
-        &app(),
-        "GET",
-        "/api/experimental/schedule?sessionID=nope",
-        None,
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "bad sessionID brand");
-    assert_eq!(json(r).await["kind"], "Query");
-
-    let r = req(
-        &app(),
-        "GET",
-        "/api/experimental/schedule?sessionID=ses_0000000000000000000000000",
-        None,
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::NOT_FOUND, "unknown session");
-
-    let r = req(
-        &app(),
-        "POST",
-        "/api/experimental/schedule",
-        Some(serde_json::json!({})),
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "missing body keys");
-
-    // Well-formed but the flag is off.
-    let sid = "ses_sched_disabled_fixture0000";
-    let r = req(
-        &app(),
-        "GET",
-        &format!("/api/experimental/schedule?sessionID={sid}"),
-        None,
-    )
-    .await;
-    // The fixture may not have that session; either way the answer is NOT a
-    // 200, and when it exists it is the ForbiddenError.
-    assert_ne!(r.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn schedule_lifecycle_round_trips() {
-    // Live: create -> {data}, list -> [one], pause/resume -> {data} with the
-    // new status, delete -> 204. `when` is a duration so the due time is real.
-    let a = app_with(serde_json::json!({"experimental": {"schedules": true}}));
-    let sid = new_session(&a).await;
-    let created = req(
-        &a,
-        "POST",
-        "/api/experimental/schedule",
-        Some(serde_json::json!({
-            "sessionID": sid,
-            "name": "nightly",
-            "prompt": "do the thing",
-            "when": {"type": "every", "every": "5 minutes"}
-        })),
-    )
-    .await;
-    if created.status() != StatusCode::OK {
-        let st = created.status();
-        let v = json(created).await;
-        panic!("create refused {st}: {v}");
-    }
-    let c = json(created).await;
-    let id = c["data"]["id"].as_str().expect("id").to_string();
-    assert_eq!(c["data"]["status"], "active");
-    assert_eq!(c["data"]["action"]["prompt"], "do the thing");
-    assert!(c["data"]["nextDueAt"].is_number(), "due time computed: {c}");
-
-    let list = json(
-        req(
-            &a,
-            "GET",
-            &format!("/api/experimental/schedule?sessionID={sid}"),
-            None,
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(list["data"].as_array().unwrap().len(), 1);
-
-    let paused = req(
-        &a,
-        "POST",
-        &format!("/api/experimental/schedule/{id}/pause"),
-        None,
-    )
-    .await;
-    assert_eq!(paused.status(), StatusCode::OK);
-    assert_eq!(json(paused).await["data"]["status"], "paused");
-
-    let resumed = req(
-        &a,
-        "POST",
-        &format!("/api/experimental/schedule/{id}/resume"),
-        None,
-    )
-    .await;
-    assert_eq!(json(resumed).await["data"]["status"], "active");
-
-    let del = req(
-        &a,
-        "DELETE",
-        &format!("/api/experimental/schedule/{id}"),
-        None,
-    )
-    .await;
-    assert_eq!(del.status(), StatusCode::NO_CONTENT);
-    let gone = req(&a, "GET", &format!("/api/experimental/schedule/{id}"), None).await;
-    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
-    assert_eq!(json(gone).await["_tag"], "ScheduleNotFoundError");
-}
-
-#[tokio::test]
-async fn schedule_unknown_id_is_not_found_with_the_reference_shape() {
-    let a = app_with(serde_json::json!({"experimental": {"schedules": true}}));
-    let r = req(&a, "GET", "/api/experimental/schedule/sch_nope", None).await;
-    assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    let v = json(r).await;
-    assert_eq!(v["_tag"], "ScheduleNotFoundError");
-    assert_eq!(v["scheduleID"], "sch_nope");
-    assert_eq!(v["message"], "Schedule not found: sch_nope");
-}
-
-#[tokio::test]
-async fn schedule_accepts_upstream_untagged_when_and_computes_cron() {
-    // Upstream's input is UNTAGGED (`{"in": "10 minutes"}`, no `type` field —
-    // schedule.ts `toWhen` picks by key presence). Requiring `type` rejected
-    // EVERY valid client payload.
-    let a = app_with(serde_json::json!({"experimental": {"schedules": true}}));
-    let sid = new_session(&a).await;
-    for when in [
-        serde_json::json!({"in": "10 minutes"}),
-        serde_json::json!({"every": "1 hour"}),
-        serde_json::json!({"at": "2030-01-01T00:00:00Z"}),
-        serde_json::json!({"cron": "*/5 * * * *"}),
-    ] {
-        let r = req(
-            &a,
-            "POST",
-            "/api/experimental/schedule",
-            Some(serde_json::json!({"sessionID": sid, "prompt": "p", "when": when})),
-        )
-        .await;
-        assert_eq!(r.status(), StatusCode::OK, "when={when}");
-        let v = json(r).await;
-        assert!(v["data"]["nextDueAt"].is_number(), "due time computed: {v}");
-        assert!(
-            v["data"]["when"]["type"].is_string(),
-            "tagged when stored: {v}"
-        );
-    }
-
-    // A spec with none of the four keys is the reference's `Expected
-    // Schedule.WhenInput` payload error.
-    let bad = req(
-        &a,
-        "POST",
-        "/api/experimental/schedule",
-        Some(serde_json::json!({"sessionID": sid, "prompt": "p", "when": {"nonsense": 1}})),
-    )
-    .await;
-    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
-
-    // A bad duration is the service's `Invalid duration` with kind schedule.
-    let bad = req(
-        &a,
-        "POST",
-        "/api/experimental/schedule",
-        Some(serde_json::json!({"sessionID": sid, "prompt": "p", "when": {"in": "10m"}})),
-    )
-    .await;
-    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
-    let v = json(bad).await;
-    assert_eq!(v["kind"], "schedule");
-    assert!(v["message"].as_str().unwrap().contains("Invalid duration"));
-}
-
-#[tokio::test]
 async fn generate_image_rejects_unknown_provider_like_the_reference() {
     // Live: unknown model -> ModelNotFoundError (404) BEFORE any capability
     // check; a known provider gets the honest unsupported answer.
@@ -550,7 +345,7 @@ async fn voice_session_validates_shape_then_reports_unavailable() {
         &app(),
         "POST",
         "/api/experimental/voice/session",
-        Some(serde_json::json!({"model": "gpt-live-1"})),
+        Some(serde_json::json!({"model": "gpt-live-1.1"})),
     )
     .await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
@@ -566,7 +361,7 @@ async fn voice_session_validates_shape_then_reports_unavailable() {
         &app(),
         "POST",
         "/api/experimental/voice/session",
-        Some(serde_json::json!({"model": "gpt-live-1", "transport": "webrtc"})),
+        Some(serde_json::json!({"model": "gpt-live-1.1", "transport": "webrtc"})),
     )
     .await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
@@ -597,13 +392,29 @@ async fn voice_session_validates_shape_then_reports_unavailable() {
             .contains("Unsupported voice model")
     );
 
-    // A supported model + transport reaches the provider and fails on the
-    // missing OpenAI credential: the reference's own message and service tag.
+    // 2.6.3 knows gpt-live-1.1 (webrtc only); a websocket request gets the
+    // model's transport refusal.
     let r = req(
         &app(),
         "POST",
         "/api/experimental/voice/session",
-        Some(serde_json::json!({"model": "gpt-live-1", "transport": {"type": "websocket"}})),
+        Some(serde_json::json!({"model": "gpt-live-1.1", "transport": {"type": "websocket"}})),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        json(r).await["message"]
+            .as_str()
+            .unwrap()
+            .contains("only supports webrtc")
+    );
+    // A supported model + supported transport reaches the provider and fails on
+    // the missing OpenAI credential: the reference's own message and service tag.
+    let r = req(
+        &app(),
+        "POST",
+        "/api/experimental/voice/session",
+        Some(serde_json::json!({"model": "gpt-realtime-2.1", "transport": {"type": "websocket"}})),
     )
     .await;
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
