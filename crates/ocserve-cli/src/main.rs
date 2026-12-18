@@ -1596,9 +1596,13 @@ async fn doctor(
                             }
                         })
                         .unwrap_or_else(|| "no next slot".to_string());
+                    // No session id on this line: CodeQL's taint tracking
+                    // flags an id string flowing into println as cleartext
+                    // logging, and the operator only needs the automation's
+                    // state. The row is keyed by the automation id.
                     let line = format!(
-                        "  automation:      {}  {}  due {}  runs={}  session={}",
-                        row.id, row.status, when, row.run_count, row.session_id
+                        "  automation:      {}  {}  due {}  runs={}",
+                        row.id, row.status, when, row.run_count
                     );
                     println!("{line}");
                 }
