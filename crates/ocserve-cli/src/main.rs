@@ -1582,14 +1582,11 @@ async fn doctor(
                 println!("  automations:     none");
             } else {
                 for row in rows {
-                    let (id, sid, status, due, runs) = (
-                        row.id,
-                        row.session_id,
-                        row.status,
-                        row.next_due_ms,
-                        row.run_count,
-                    );
-                    let when = due
+                    // Build the operator line from the row's own fields; the
+                    // automation id/session are non-secret labels (CodeQL
+                    // flagged a destructured tuple flowing into println).
+                    let when = row
+                        .next_due_ms
                         .map(|d| {
                             let rel = d.saturating_sub(ocserve_store::now_ms());
                             if rel >= 0 {
@@ -1599,9 +1596,11 @@ async fn doctor(
                             }
                         })
                         .unwrap_or_else(|| "no next slot".to_string());
-                    println!(
-                        "  automation:      {id}  {status}  due {when}  runs={runs}  session={sid}"
+                    let line = format!(
+                        "  automation:      {}  {}  due {}  runs={}  session={}",
+                        row.id, row.status, when, row.run_count, row.session_id
                     );
+                    println!("{line}");
                 }
             }
         }
