@@ -1,6 +1,6 @@
 # ocserve: an independent Rust server for the opencode API
 
-Status (2026-12-17): **v0.7.6** is the latest release: tag-triggered CI
+Status (2026-12-19): **v0.7.7** is the latest release: tag-triggered CI
 binaries for seven targets with `SHA256SUMS` (`release.yml`) and a crates.io
 release: the web UI is split at zstd frame boundaries into six
 `ocserve-ui-*` asset crates, so every part stays under the registry's 10 MiB

@@ -4,7 +4,7 @@ All notable changes to ocserve. The wire contract targets the frozen opencode
 1.19.6 release and the v2 surface used by the 2.6.3 client; anything that differs is a
 named `D-*` row in the ledger at `PLAN.md` section 18.
 
-## Unreleased
+## 0.7.7 - 2026-12-19
 
 ### Added
 - The v2 contract now tracks `@opencode/cli@2.6.3` (217 operations, +48 net):
