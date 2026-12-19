@@ -305,6 +305,21 @@ impl BlobStore {
         Ok(out)
     }
 
+    /// Remove one content object's on-disk chunks (after its last reference
+    /// was tombstoned). The layout is `chunks/<first2>/<sha>/<ord>`.
+    pub fn remove_object(&self, sha: &str) -> Result<usize> {
+        if sha.len() != 64 || sha.starts_with('.') {
+            return Ok(0);
+        }
+        let obj_dir = self.root.join("chunks").join(&sha[..2]).join(sha);
+        if !obj_dir.exists() {
+            return Ok(0);
+        }
+        let n = fs::read_dir(&obj_dir).map(|d| d.count()).unwrap_or(0);
+        fs::remove_dir_all(&obj_dir)?;
+        Ok(n)
+    }
+
     /// Boot-time orphan sweep: chunk dirs with no live blob_object row are deleted.
     /// `live` closure answers from the DB (writer transaction already committed —
     /// orphans are by definition unreferenced). Grace-period deferred to caller.
@@ -337,6 +352,80 @@ impl BlobStore {
         }
         Ok(removed)
     }
+
+    /// Background orphan sweep with a creation-time grace period: removes
+    /// chunk dirs with no live `blob_object` row only when the object dir's
+    /// mtime is older than `min_age`. The grace window prevents deleting a
+    /// content object that a concurrent `put` just published before its DB
+    /// row commits (crash protocol: chunks are published first, row second).
+    /// Returns the number of removed object directories.
+    pub fn gc_orphans_aged<F: Fn(&str) -> bool>(
+        &self,
+        live: F,
+        min_age: std::time::Duration,
+    ) -> Result<usize> {
+        let chunks = self.root.join("chunks");
+        let now = std::time::SystemTime::now();
+        let mut removed = 0;
+        let entries = match fs::read_dir(&chunks) {
+            Ok(e) => e,
+            Err(_) => return Ok(0),
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue; // staging
+            }
+            let pre = match fs::read_dir(e.path()) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            for obj in pre.flatten() {
+                let sha = obj.file_name().to_string_lossy().to_string();
+                if sha.starts_with('.') || sha.len() != 64 {
+                    continue;
+                }
+                if live(&sha) {
+                    continue;
+                }
+                let old_enough = obj
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= min_age);
+                if old_enough {
+                    match fs::remove_dir_all(obj.path()) {
+                        Ok(()) => removed += 1,
+                        Err(e) => {
+                            tracing::warn!("blob GC {}: {e}", obj.path().display());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// Which content objects are live: any `blob_object` row (crash protocol),
+/// any live `blob_meta` row, or any `msg_part` still carrying the sha.
+pub fn live_blob_hashes(db: &std::path::Path) -> Result<std::collections::HashSet<String>> {
+    let r = crate::pragma::open_reader(db)?;
+    let mut out = std::collections::HashSet::new();
+    let mut stmt = r.prepare_cached("SELECT sha FROM blob_object")?;
+    for s in stmt.query_map([], |x| x.get::<_, String>(0))?.flatten() {
+        out.insert(s);
+    }
+    let mut stmt = r.prepare_cached("SELECT sha FROM blob_meta WHERE deleted_at IS NULL")?;
+    for s in stmt.query_map([], |x| x.get::<_, String>(0))?.flatten() {
+        out.insert(s);
+    }
+    let mut stmt = r.prepare_cached("SELECT blob_sha FROM msg_part WHERE blob_sha IS NOT NULL")?;
+    for s in stmt.query_map([], |x| x.get::<_, String>(0))?.flatten() {
+        out.insert(s);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

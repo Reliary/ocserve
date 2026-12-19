@@ -294,7 +294,7 @@ from `reliary8/.../schema.rs:45-52`).
 7. Import fixture (incl. 122 MB row): peak RSS < 300 MB, canonical hash equality.
 
 ## Schema versions (continued)
-The current schema is **v22** (`crates/ocserve-store/src/schema.rs` `SCHEMA_VERSION = 22`);
+The current schema is **v23** (`crates/ocserve-store/src/schema.rs` `SCHEMA_VERSION = 22`);
 every migration step is one transaction (DDL + `user_version`) and fresh DBs get the current
 DDL directly. The per-version detail below is the 2026-10 record for the early versions;
 consult `schema.rs` for the current set.

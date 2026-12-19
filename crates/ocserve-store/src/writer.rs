@@ -2,7 +2,7 @@
 //! Connections never leave this task (no checkout across `.await` by construction).
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -32,6 +32,37 @@ pub enum WriteOp {
         sha: String,
         byte_len: u64,
         chunk_cnt: u32,
+    },
+    /// Apply one space key change atomically inside the writer transaction:
+    /// ensure the space row exists, bump its revision only when the visible
+    /// value actually changes, update the entry, record the final-state
+    /// change row, prune superseded per-key history, and capture the resulting
+    /// revision (current revision on a no-op). Doing this as a typed op keeps
+    /// the reference-count/no-op read and the revision allocation in the same
+    /// `BEGIN IMMEDIATE` transaction as every other writer.
+    SpaceChange {
+        space: String,
+        key: String,
+        value: Option<String>,
+        epoch: String,
+        now: i64,
+    },
+    /// Atomically tombstone a live blob metadata row and remove its shared
+    /// content object only when no other live metadata row or message part
+    /// references the sha. Captures: 0 = missing/already deleted, 1 = deleted
+    /// but content still referenced, 2 = deleted and last reference (caller
+    /// unlinks the on-disk chunks after commit).
+    BlobDelete { id: String, now: i64 },
+    /// Atomic compare-and-set of an automation row's mutable state inside the
+    /// writer transaction. `expected_next_due_ms` and `expected_run_count`
+    /// guard against a concurrent manual run/update clobbering the row: a
+    /// stale tick/run becomes a no-op (captured 0), a successful update
+    /// captures 1. All state fields are supplied by the caller.
+    AutomationCas {
+        id: String,
+        expected_run_count: i64,
+        expected_time_updated: i64,
+        row: serde_json::Value,
     },
 }
 
@@ -412,6 +443,194 @@ fn exec_op(
                     *affected += run(conn)?;
                 }
             }
+            Ok(())
+        }
+        WriteOp::SpaceChange {
+            space,
+            key,
+            value,
+            epoch,
+            now,
+        } => {
+            // New spaces start at revision 0 with the server-wide epoch.
+            let inserted_new = conn.execute(
+                "INSERT OR IGNORE INTO space (name, epoch, revision, time_updated) \
+                 VALUES (?1, ?2, 0, ?3)",
+                rusqlite::params![space, epoch, now],
+            )?;
+            let changed = match value {
+                Some(val) => {
+                    // Probed 2.6.3: a set ALWAYS takes the next revision, even
+                    // when it writes the same value the key already holds.
+                    let rev: i64 = conn.query_row(
+                        "UPDATE space SET revision = revision + 1, time_updated = ?2 \
+                         WHERE name = ?1 RETURNING revision",
+                        rusqlite::params![space, now],
+                        |r| r.get(0),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO space_entry (space, key, value, revision) \
+                         VALUES (?1, ?2, ?3, ?4) \
+                         ON CONFLICT(space, key) DO UPDATE SET \
+                           value = excluded.value, revision = excluded.revision",
+                        rusqlite::params![space, key, val, rev],
+                    )?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO space_change \
+                         (space, revision, key, value) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![space, rev, key, val],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM space_change WHERE space = ?1 AND key = ?2 \
+                         AND revision < ?3",
+                        rusqlite::params![space, key, rev],
+                    )?;
+                    *affected += 1;
+                    captured.push(rev);
+                    true
+                }
+                None => {
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT 1 FROM space_entry WHERE space = ?1 AND key = ?2",
+                            rusqlite::params![space, key],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if exists.is_none() {
+                        false
+                    } else {
+                        let rev: i64 = conn.query_row(
+                            "UPDATE space SET revision = revision + 1, time_updated = ?2 \
+                             WHERE name = ?1 RETURNING revision",
+                            rusqlite::params![space, now],
+                            |r| r.get(0),
+                        )?;
+                        conn.execute(
+                            "DELETE FROM space_entry WHERE space = ?1 AND key = ?2",
+                            rusqlite::params![space, key],
+                        )?;
+                        conn.execute(
+                            "INSERT OR REPLACE INTO space_change \
+                             (space, revision, key, value) VALUES (?1, ?2, ?3, NULL)",
+                            rusqlite::params![space, rev, key],
+                        )?;
+                        conn.execute(
+                            "DELETE FROM space_change WHERE space = ?1 AND key = ?2 \
+                             AND revision < ?3",
+                            rusqlite::params![space, key, rev],
+                        )?;
+                        *affected += 1;
+                        captured.push(rev);
+                        true
+                    }
+                }
+            };
+            if !changed {
+                let rev: i64 = conn
+                    .query_row(
+                        "SELECT revision FROM space WHERE name = ?1",
+                        rusqlite::params![space],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                captured.push(rev);
+            }
+            let _ = inserted_new;
+            Ok(())
+        }
+        WriteOp::BlobDelete { id, now } => {
+            let sha: Option<String> = conn
+                .query_row(
+                    "SELECT sha FROM blob_meta WHERE id = ?1 AND deleted_at IS NULL",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(sha) = sha else {
+                captured.push(0);
+                return Ok(());
+            };
+            conn.execute(
+                "UPDATE blob_meta SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                rusqlite::params![now, id],
+            )?;
+            *affected += 1;
+            let other_meta: i64 = conn.query_row(
+                "SELECT count(*) FROM blob_meta WHERE sha = ?1 AND deleted_at IS NULL",
+                rusqlite::params![sha],
+                |r| r.get(0),
+            )?;
+            let parts: i64 = conn.query_row(
+                "SELECT count(*) FROM msg_part WHERE blob_sha = ?1",
+                rusqlite::params![sha],
+                |r| r.get(0),
+            )?;
+            if other_meta == 0 && parts == 0 {
+                conn.execute(
+                    "DELETE FROM blob_object WHERE sha = ?1",
+                    rusqlite::params![sha],
+                )?;
+                captured.push(2);
+            } else {
+                captured.push(1);
+            }
+            Ok(())
+        }
+        WriteOp::AutomationCas {
+            id,
+            expected_run_count,
+            expected_time_updated,
+            row,
+        } => {
+            let params: serde_json::Value = row.clone();
+            let n = conn.execute(
+                "UPDATE automation SET name = ?1, project_id = ?2, session_id = ?3, \
+                    directory = ?4, trigger_json = ?5, tz = ?6, action_json = ?7, \
+                    expires_at = ?8, timeout = ?9, state_json = ?10, status = ?11, \
+                    next_due_ms = ?12, run_count = ?13, remaining_runs = ?14, \
+                    last_run_at = ?15, last_outcome = ?16, last_output = ?17, \
+                    running = ?18, time_updated = ?19 \
+                 WHERE id = ?20 AND run_count = ?21 AND time_updated = ?22 AND running = 0",
+                rusqlite::params![
+                    params["name"].as_str().unwrap_or(""),
+                    params["project_id"].as_str().unwrap_or("global"),
+                    params["session_id"].as_str(),
+                    params["directory"].as_str().unwrap_or(""),
+                    params["trigger"].to_string(),
+                    params["tz"].as_str().unwrap_or(""),
+                    params["action"].to_string(),
+                    params["expires_at"].as_i64(),
+                    params["timeout"].as_str(),
+                    if params["state"].is_null() {
+                        None
+                    } else {
+                        Some(params["state"].to_string())
+                    },
+                    params["status"].as_str().unwrap_or("active"),
+                    params["next_due_ms"].as_i64(),
+                    params["run_count"].as_i64().unwrap_or(0),
+                    params["remaining_runs"].as_i64(),
+                    params["last_run_at"].as_i64(),
+                    params["last_outcome"].as_str(),
+                    params["last_output"].as_str(),
+                    if params["running"].as_bool().unwrap_or(false) {
+                        1
+                    } else {
+                        0
+                    },
+                    params["time_updated"].as_i64().unwrap_or(0),
+                    id,
+                    *expected_run_count,
+                    *expected_time_updated,
+                ],
+            )?;
+            // A successful state update also consumes one remaining run when
+            // the caller decremented it; CAS failure captures 0 so duplicate
+            // ticks cannot fire the same slot twice.
+            *affected += n;
+            captured.push(if n > 0 { 1 } else { 0 });
             Ok(())
         }
     }

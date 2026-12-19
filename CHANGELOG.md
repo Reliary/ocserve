@@ -4,7 +4,7 @@ All notable changes to ocserve. The wire contract targets the frozen opencode
 1.19.6 release and the v2 surface used by the 2.6.3 client; anything that differs is a
 named `D-*` row in the ledger at `PLAN.md` section 18.
 
-## Unreleased
+## 0.7.7 - 2026-12-19
 
 ### Added
 - The v2 contract now tracks `@opencode/cli@2.6.3` (217 operations, +48 net):
@@ -31,7 +31,80 @@ named `D-*` row in the ledger at `PLAN.md` section 18.
   ocserve's own credential table all win over it; keys never appear in
   provider payloads. (`D-V2-LEGACY-AUTH` for skipped OAuth entries.)
 
-### Fixed
+### Fixed (review remediation)
+- Closed the security/SRE review findings on the 2.6.3 bug hunt:
+  - Blob list pages now honor the reference base64url cursor carrying the
+    originating `sessionID`/`mime` filter (cursor pages ignore direct filters
+    and do not leak cross-session blobs), cap `limit` to 500, and emit both
+    edge cursors on a non-empty page / nulls on an empty one. Blob byte
+    deletion now tombstones and refcounts in the same writer transaction, so
+    concurrent identical-content creates cannot lose chunks and a still
+    referenced `msg_part` prevents object removal. On-disk chunks of a deleted
+    last reference are reclaimed by the orphan sweep (no request-path unlink
+    racing a concurrent identical put).
+  - Session assets cap `limit` at 500, stop decoding blobs inside the DB reader,
+    skip non-media part types, bound the candidate scan, and bound total
+    decoded payload to 8 MiB.
+  - Automation durations/dates reject overflow (`every` capped at 10 years,
+    checked due/cron arithmetic, years 1–9999), cron scans iterate allowed
+    day/hour/minute sets (impossible cron returns 400 quickly, matching the
+    reference's `cron never runs` refusal path), and shell automations require
+    a live bound session (deleted sessions pause/done rather than spawning).
+  - Space writes enforce the 1 MiB total UTF-8 value cap, reject duplicate
+    spaces on sync/subscribe/unsubscribe with the reference's exact field
+    error, bump revisions for each accepted change (deleting an unset key is a
+    no-op; setting an existing value still bumps, as probed), prune superseded
+    per-key `space_change` rows, page snapshots/deltas at 500 keys with `next`
+    cursors, and run revision allocation inside the single writer transaction.
+  - Added regression tests for blob cursor filter carriage, blob refcounted
+    deletion (including a referenced message part), asset limit bounds,
+    automation overflow/cron impossible-expression and tz scheduling behaviour,
+    space no-op revisions/duplicate spaces/value cap, cursor paging, push
+    persistence, transactional blob delete, and aged orphan GC.
+- Review remediation wave:
+  - schema v23 (`idx_blob_meta_sha`, `idx_part_blob_sha`,
+    `idx_space_entry_rev`, `automation.remaining_runs`,
+    `push_device.server_public_key`/`server_key_pkcs8`); legacy schedule
+    migration preserves `ends_at_ms`/`remaining_runs` and rejects corrupt
+    `when_json` instead of dropping rows.
+  - Blob delete is fully transactional (`WriteOp::BlobDelete`), chunk dirs
+    are reclaimed by an hourly aged orphan sweep in the CLI maintenance
+    sampler; blob upload route has a four-permit concurrency gate.
+  - Push registration preserves per-device server keypair, settings and
+    future-expiry validation; re-registration stability tested.
+  - Automation ticks, manual runs, pause/resume and create/update/deletes share
+    one lock plus `AutomationCas` (`run_count`+`time_updated` guard); errors
+    propagate/log with causes; legacy run bounds are consumed; cron honors
+    trigger `tz` via wall-clock zone conversion; TZif reads cached +
+    canonicalized.
+  - Asset list scan bound fixed (capped candidate window, 8 MiB decode budget,
+    pagination ceiling); recursive job queries use `UNION` (cycle-safe).
+- `SCHEMA_VERSION` is now 23; new migration test modules cover legacy bounds
+  and corrupt-schedule rejection.
+- The 2.6.3 v2 families now match the reference under malformed input, pagination
+  and concurrency, not just happy paths (`K-V2-BUGHUNT-263`):
+  - automation: decode → lookup → semantic validation order; `at` instants
+    normalized to RFC3339 with IANA TZif wall-clock conversion; cron sets
+    (ranges/lists/names), `every` minimum one minute and strict duration units;
+    pause/resume preserve `nextDueAt`; `expires` is returned on the wire;
+    update payload validated before the lookup.
+  - blob: default list limit 50, reference `{time,id,direction}` cursors with
+    backward paging, case-sensitive `mime` prefix, `InvalidCursorError` on bad
+    cursors, 100 KB metadata cap, attachment/security response headers, content
+    object cleanup on last-reference delete, 64 MiB body limit.
+  - space: server-wide persisted epoch rotated on reset, probe-exact per-change
+    revisions, final-state deltas with tombstones, a process lock serialising
+    read-compute-write.
+  - secret/push/machine: scope and projectID rules, list inclusion semantics,
+    omitted null `projectID`, P-256 public-key verification and server-generated
+    response key, `until`/`expiresAt` bounds, device-bell existence, machine-name
+    rules, replace-on-create, update decode before lookup, ticket validation and
+    `~` percent-encoding.
+  - assets/context/jobs/MCP-apps/generate/skill: inline + blobbed media parts,
+    counts over the filtered set, `{}` cursor at the end, closed-contract context
+    projections, job enum validation with recursive descendants, MCP-app gate
+    order, generate input/model validation, skill empty-path route.
+  - `spec-validate.py` recognises slot-named `v2.json` contracts as v2.
 - On macOS the contained-spawn shell wrapper wrote to `/proc/self/oom_score_adj`
   and appended `No such file or directory` to every bash tool result. The
   wrapper is now used on Linux only (`K-CONTAIN`).

@@ -90,7 +90,28 @@ impl ShellRegistry {
         }
         let id = sh_id();
         let (kind, program) = ocserve_store::platform::shell();
-        let mut sc = kind.command(&program, command);
+        // Every runtime child spawn must go through the containment seam
+        // (guard rule 45). Shell automations and `/api/shell` share the bash
+        // tool's `kids/tools` leaf so a user command can never run in the
+        // server's `main/` OOM budget.
+        let base = kind.command(&program, command);
+        let shape = ocserve_store::cgroup::contained(&program, "tools");
+        let mut sc = if shape.program == "sh" {
+            let mut wrapped = std::process::Command::new(&shape.program);
+            wrapped.args(&shape.prefix);
+            wrapped.args(base.get_args());
+            wrapped
+        } else {
+            base
+        };
+        match &shape.cgroup {
+            Some(path) => {
+                sc.env(ocserve_store::cgroup::ENV, path);
+            }
+            None => {
+                sc.env_remove(ocserve_store::cgroup::ENV);
+            }
+        }
         let child = sc
             .current_dir(cwd)
             .stdout(std::process::Stdio::piped())
