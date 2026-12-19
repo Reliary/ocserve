@@ -140,7 +140,15 @@ def main():
     # bump produced a wall of false violations. Derive the major version from
     # the filename instead.
     _m = re.search(r"(\d+)\.\d+\.\d+\.json$", os.path.basename(spec_path))
-    is_v2 = bool(_m) and int(_m.group(1)) >= 2
+    # Slot-named assets (`v2.json`) carry no version: fall back to the path
+    # segment, then to the schema set (v2-only schemas like Automation.Info).
+    _b = os.path.basename(spec_path)
+    if _m:
+        is_v2 = int(_m.group(1)) >= 2
+    elif _b.startswith("v2") or "/v2/" in spec_path or "/v2.json" in spec_path:
+        is_v2 = True
+    else:
+        is_v2 = False
 
     checked = 0
     skipped = 0
@@ -153,7 +161,11 @@ def main():
             req = urllib.request.Request(
                 base + "/session", data=json.dumps({"title": "specv2"}).encode(),
                 headers={"Content-Type": "application/json"}, method="POST")
-            session_id = json.loads(urllib.request.urlopen(req, timeout=8).read()).get("id")
+            seed_resp = json.loads(urllib.request.urlopen(req, timeout=8).read())
+            # v2 create is enveloped (`{data: Info}`); the v1 arm returns the
+            # bare Info. Reading only `.get("id")` left session_id None on v2
+            # and silently skipped every session-scoped GET (found 2026-12-18).
+            session_id = seed_resp.get("id") or (seed_resp.get("data") or {}).get("id")
         except Exception:
             session_id = None
     for path, ops in spec["paths"].items():

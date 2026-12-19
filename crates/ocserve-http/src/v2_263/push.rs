@@ -55,6 +55,82 @@ fn bell_json(level: &str, until: Option<i64>) -> Value {
     b
 }
 
+fn until_field(body: &Value) -> Result<Option<i64>, HttpError> {
+    match body.get("until") {
+        None => Ok(None),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(v) if v >= 0 => Ok(Some(v)),
+            Some(_) => Err(bad_request(
+                "Expected a value greater than or equal to 0\n  at [\"until\"]",
+            )),
+            None => Err(bad_request("Expected an integer\n  at [\"until\"]")),
+        },
+        Some(Value::Null) => Err(bad_request("Expected number\n  at [\"until\"]")),
+        Some(_) => Err(bad_request("Expected number\n  at [\"until\"]")),
+    }
+}
+
+/// Validate an uncompressed P-256 public key (base64 of the 65-byte SEC1
+/// point). Upstream rejects keys that do not parse as a P-256 point.
+fn valid_p256_public_key(raw: &str) -> bool {
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw) else {
+        return false;
+    };
+    if bytes.len() != 65 || bytes[0] != 0x04 {
+        return false;
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let Ok(priv_key) =
+        ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+    else {
+        return false;
+    };
+    let peer = ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P256, &bytes);
+    ring::agreement::agree_ephemeral(priv_key, &peer, |_| Ok::<(), ring::error::Unspecified>(()))
+        .is_ok()
+}
+
+/// A persisted P-256 keypair for one phone. The reference keeps the phone's
+/// own public key plus a server-generated keypair (`serverKey` + `secret`)
+/// per device. We do the same: PKCS#8 private key (base64 text; never sent on
+/// the wire) and uncompressed public key (base64; returned to the phone, stays
+/// stable across re-registration and restarts).
+fn generate_push_keypair() -> Result<(String, String), HttpError> {
+    use base64::Engine as _;
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &rng,
+    )
+    .map_err(|_| unavailable("push", "server push key generation failed"))?;
+    let _key = ring::signature::EcdsaKeyPair::from_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        pkcs8.as_ref(),
+        &rng,
+    )
+    .map_err(|_| unavailable("push", "server push key generation failed"))?;
+    let pkcs8_der = pkcs8.as_ref();
+    // SubjectPublicKeyInfo is the last 65-byte uncompressed SEC1 point in
+    // the fixed P-256 SPKI suffix of the ring-generated keypair.
+    if pkcs8_der.len() < 65 || pkcs8_der[pkcs8_der.len() - 65] != 0x04 {
+        return Err(unavailable("push", "server push key generation failed"));
+    }
+    let pub_b64 =
+        base64::engine::general_purpose::STANDARD.encode(&pkcs8_der[pkcs8_der.len() - 65..]);
+    if !valid_p256_public_key(&pub_b64) {
+        return Err(unavailable("push", "server push key generation failed"));
+    }
+    let pkcs8_b64 = base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref());
+    Ok((pub_b64, pkcs8_b64))
+}
+
+/// Serialize push registration (per-device key creation/preservation).
+fn push_registration_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Load the whole push snapshot from one connection.
 fn push_snapshot(db: &std::path::Path) -> anyhow::Result<(Value, Vec<Value>, Value)> {
     let r = ocserve_store::pragma::open_reader(db)?;
@@ -121,15 +197,12 @@ pub async fn push_settings_put(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, HttpError> {
-    let Some(paused) = body.get("paused").and_then(|v| v.as_bool()) else {
-        return Err(bad_request("Missing key\n  at [\"paused\"]"));
+    let paused = match body.get("paused") {
+        None => return Err(bad_request("Missing key\n  at [\"paused\"]")),
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_request("Expected boolean\n  at [\"paused\"]")),
     };
-    let until = match body.get("until") {
-        Some(v) if v.is_i64() || v.is_u64() => v.as_i64(),
-        Some(Value::Null) => None,
-        Some(_) => return Err(bad_request("Expected an integer\n  at [\"until\"]")),
-        None => None,
-    };
+    let until = until_field(&body)?;
     let now = now_ms();
     write_ops(
         &st,
@@ -153,18 +226,15 @@ pub async fn push_settings_put(
 }
 
 fn parse_bell(body: &Value) -> Result<Value, HttpError> {
-    let Some(level) = body.get("level").and_then(|v| v.as_str()) else {
-        return Err(bad_request("Missing key\n  at [\"level\"]"));
+    let level = match body.get("level") {
+        None => return Err(bad_request("Missing key\n  at [\"level\"]")),
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err(bad_request("Expected string\n  at [\"level\"]")),
     };
     if !level_ok(level) {
         return Err(bad_request("Expected Push.Level\n  at [\"level\"]"));
     }
-    let until = match body.get("until") {
-        Some(v) if v.is_i64() || v.is_u64() => v.as_i64(),
-        Some(Value::Null) => None,
-        Some(_) => return Err(bad_request("Expected an integer\n  at [\"until\"]")),
-        None => None,
-    };
+    let until = until_field(body)?;
     Ok(bell_json(level, until))
 }
 
@@ -180,9 +250,6 @@ pub async fn push_session_put(
         ));
     }
     let bell = parse_bell(&body)?;
-    if !ocserve_store::session_exists(&st.db, &sid).map_err(internal)? {
-        return Err(session_not_found(&sid));
-    }
     let now = now_ms();
     write_ops(
         &st,
@@ -256,7 +323,7 @@ fn push_device_bad_id(_id: &str) -> HttpError {
     )
 }
 
-/// PUT /api/experimental/push/device/{deviceID} — register a device.
+/// PUT /api/experimental/push/device/{deviceID} — register or renew a device.
 pub async fn push_device_put(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -282,9 +349,23 @@ pub async fn push_device_put(
     let Some(expires) = body.get("expiresAt").and_then(|v| v.as_i64()) else {
         return Err(bad_request("Missing key\n  at [\"expiresAt\"]"));
     };
+    if expires < 0 {
+        return Err(bad_request(
+            "Expected a value greater than or equal to 0\n  at [\"expiresAt\"]",
+        ));
+    }
+    let now = now_ms();
+    if expires <= now {
+        return Err(bad_request("expiresAt must be in the future"));
+    }
     let Some(public_key) = body.get("publicKey").and_then(|v| v.as_str()) else {
         return Err(bad_request("Missing key\n  at [\"publicKey\"]"));
     };
+    if !valid_p256_public_key(public_key) {
+        return Err(bad_request(
+            "publicKey must be a base64 uncompressed P-256 public key",
+        ));
+    }
     let Some(platform) = body.get("platform").and_then(|v| v.as_str()) else {
         return Err(bad_request("Missing key\n  at [\"platform\"]"));
     };
@@ -296,6 +377,11 @@ pub async fn push_device_put(
     };
     let settings = match body.get("settings") {
         Some(s) => {
+            if !s.is_object() {
+                return Err(bad_request(
+                    "Expected Push.DeviceSettings\n  at [\"settings\"]",
+                ));
+            }
             let Some(d) = s.get("default").and_then(|v| v.as_str()) else {
                 return Err(bad_request("Missing key\n  at [\"settings\"][\"default\"]"));
             };
@@ -304,20 +390,67 @@ pub async fn push_device_put(
                     "Expected Push.Level\n  at [\"settings\"][\"default\"]",
                 ));
             }
-            json!({"default": d})
+            Some(json!({"default": d}))
         }
-        None => json!({"default": "all"}),
+        None => None,
     };
-    let now = now_ms();
+    let _guard = push_registration_lock().lock().await;
+    let id_read = id.clone();
+    let existing = blocking(&st, move |db| {
+        let r = ocserve_store::pragma::open_reader(db)?;
+        let mut stmt = r.prepare_cached(
+            "SELECT server_public_key, server_key_pkcs8, settings_json \
+               FROM push_device WHERE id = ?1",
+        )?;
+        let out: Vec<Value> = stmt
+            .query_map([&id_read], |x| {
+                Ok(json!({
+                    "server_public_key": x.get::<_, Option<String>>(0)?,
+                    "server_key_pkcs8": x.get::<_, Option<String>>(1)?,
+                    "settings_json": x.get::<_, Option<String>>(2)?,
+                }))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+        Ok(out)
+    })
+    .await?;
+    let existing = existing.into_iter().next();
+    let (server_public, server_pkcs8) = match existing.as_ref() {
+        Some(e)
+            if e["server_public_key"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+                && e["server_key_pkcs8"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty()) =>
+        {
+            (
+                e["server_public_key"].as_str().unwrap_or("").to_string(),
+                e["server_key_pkcs8"].as_str().unwrap_or("").to_string(),
+            )
+        }
+        _ => generate_push_keypair()?,
+    };
+    let new_settings = settings.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|e| e["settings_json"].as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_else(|| json!({"default": "all"}))
+    });
     write_ops(
         &st,
         vec![ocserve_store::writer::WriteOp::Sql {
             sql: "INSERT INTO push_device (id, name, platform, callback_url, public_key, \
-                  expires_at, settings_json, paused, time_created, time_updated) \
-                  VALUES (?1,?2,?3,?4,?5,?6,?7, COALESCE((SELECT paused FROM push_device WHERE id=?1), 0), \
-                          COALESCE((SELECT time_created FROM push_device WHERE id=?1), ?8), ?9) \
+                  server_public_key, server_key_pkcs8, expires_at, settings_json, paused, \
+                  time_created, time_updated) \
+                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9, \
+                          COALESCE((SELECT paused FROM push_device WHERE id=?1), 0), \
+                          COALESCE((SELECT time_created FROM push_device WHERE id=?1), ?10), ?11) \
                   ON CONFLICT(id) DO UPDATE SET name=excluded.name, platform=excluded.platform, \
                   callback_url=excluded.callback_url, public_key=excluded.public_key, \
+                  server_public_key=excluded.server_public_key, server_key_pkcs8=excluded.server_key_pkcs8, \
                   expires_at=excluded.expires_at, settings_json=excluded.settings_json, \
                   time_updated=excluded.time_updated"
                 .into(),
@@ -327,15 +460,17 @@ pub async fn push_device_put(
                 json!(platform),
                 json!(callback),
                 json!(public_key),
+                json!(server_public),
+                json!(server_pkcs8),
                 json!(expires),
-                json!(settings.to_string()),
+                json!(new_settings.to_string()),
                 json!(now),
                 json!(now),
             ],
         }],
     )
     .await?;
-    Ok(Json(json!({"data": {"publicKey": public_key}})))
+    Ok(Json(json!({"data": {"publicKey": server_public}})))
 }
 
 /// PATCH /api/experimental/push/device/{deviceID} — `{paused?, settings?}`.
@@ -346,6 +481,27 @@ pub async fn push_device_patch(
 ) -> Result<Json<Value>, HttpError> {
     if !device_id_ok(&id) {
         return Err(push_device_bad_id(&id));
+    }
+    if !body.is_object() {
+        return Err(bad_request("Expected object\n  at [\"body\"]"));
+    }
+    if let Some(p) = body.get("paused")
+        && !p.is_boolean()
+    {
+        return Err(bad_request("Expected boolean\n  at [\"paused\"]"));
+    }
+    if let Some(s) = body.get("settings") {
+        let Some(obj) = s.as_object() else {
+            return Err(bad_request("Expected object\n  at [\"settings\"]"));
+        };
+        let Some(d) = obj.get("default").and_then(|v| v.as_str()) else {
+            return Err(bad_request("Missing key\n  at [\"settings\"][\"default\"]"));
+        };
+        if !level_ok(d) {
+            return Err(bad_request(
+                "Expected Push.Level\n  at [\"settings\"][\"default\"]",
+            ));
+        }
     }
     let found = blocking(&st, {
         let id = id.clone();
@@ -366,13 +522,16 @@ pub async fn push_device_patch(
     let Some(row) = found.into_iter().next() else {
         return Err(push_device_not_found(&id));
     };
+    if !body.is_object() {
+        return Err(bad_request("Expected object\n  at [\"body\"]"));
+    }
     let paused = match body.get("paused") {
         Some(Value::Bool(b)) => Some(*b),
-        Some(_) => return Err(bad_request("Expected a boolean\n  at [\"paused\"]")),
+        Some(_) => return Err(bad_request("Expected boolean\n  at [\"paused\"]")),
         None => None,
     };
     let settings = match body.get("settings") {
-        Some(s) => {
+        Some(Value::Object(s)) => {
             let Some(d) = s.get("default").and_then(|v| v.as_str()) else {
                 return Err(bad_request("Missing key\n  at [\"settings\"][\"default\"]"));
             };
@@ -382,6 +541,9 @@ pub async fn push_device_patch(
                 ));
             }
             Some(json!({"default": d}))
+        }
+        Some(_) => {
+            return Err(bad_request("Expected object\n  at [\"settings\"]"));
         }
         None => None,
     };
@@ -411,10 +573,29 @@ pub async fn push_device_patch(
                 "SELECT id, name, platform, expires_at, public_key, settings_json, paused, \
                         time_created, time_updated FROM push_device WHERE id = ?1",
             )?;
-            let out: Vec<Value> = stmt
+            let mut out: Vec<Value> = stmt
                 .query_map([&id], device_row)?
                 .filter_map(|x| x.ok())
                 .collect();
+            if let Some(dev) = out.first_mut() {
+                let mut bstmt = r.prepare_cached(
+                    "SELECT session_id, level, until FROM push_device_session_bell \
+                      WHERE device_id = ?1",
+                )?;
+                let mut smap = serde_json::Map::new();
+                for row in bstmt
+                    .query_map([&id], |x| {
+                        Ok((
+                            x.get::<_, String>(0)?,
+                            bell_json(&x.get::<_, String>(1)?, x.get::<_, Option<i64>>(2)?),
+                        ))
+                    })?
+                    .filter_map(|x| x.ok())
+                {
+                    smap.insert(row.0, row.1);
+                }
+                dev["sessions"] = Value::Object(smap);
+            }
             Ok(out)
         }
     })
@@ -518,6 +699,26 @@ pub async fn push_device_session_delete(
         return Err(bad_params(
             "Expected a string starting with \"ses\"\n  at [\"sessionID\"]",
         ));
+    }
+    let known = blocking(&st, {
+        let did = did.clone();
+        move |db| {
+            let r = ocserve_store::pragma::open_reader(db)?;
+            let n: i64 = r.query_row(
+                "SELECT count(*) FROM push_device WHERE id = ?1",
+                [&did],
+                |x| x.get(0),
+            )?;
+            Ok(vec![json!(n)])
+        }
+    })
+    .await?
+    .first()
+    .and_then(|v| v.as_i64())
+    .unwrap_or(0)
+        > 0;
+    if !known {
+        return Err(push_device_not_found(&did));
     }
     write_ops(
         &st,

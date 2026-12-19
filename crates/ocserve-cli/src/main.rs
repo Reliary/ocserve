@@ -1071,6 +1071,32 @@ async fn serve(
                     if pruned > 0 {
                         tracing::info!("snapshot: pruned {pruned} shadow repo(s)");
                     }
+                    // Blob orphan cleanup: after tombstone/last-reference
+                    // deletion, chunk files are reclaimed only once a
+                    // `blob_object` row is already gone AND an hour has passed
+                    // (the grace period protects a concurrent identical put
+                    // that wrote chunks before its DB commit). Runs hourly on
+                    // the blocking pool; a failure is logged, never fatal.
+                    let bdb = st.db.clone();
+                    let broot = data_dir_sampler.join("blobs");
+                    let blob_removed = tokio::task::spawn_blocking(move || {
+                        let store = ocserve_store::BlobStore::new(&broot)?;
+                        let live = ocserve_store::blob::live_blob_hashes(&bdb)?;
+                        let removed = store.gc_orphans_aged(
+                            |sha| live.contains(sha),
+                            std::time::Duration::from_secs(3600),
+                        )?;
+                        Ok::<usize, anyhow::Error>(removed)
+                    })
+                    .await;
+                    match blob_removed {
+                        Ok(Ok(n)) if n > 0 => {
+                            tracing::info!("blob GC: reclaimed {n} orphan object(s)")
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::warn!("blob GC failed: {e:#}"),
+                        Err(e) => tracing::warn!("blob GC task failed: {e}"),
+                    }
                 }
             }
         });

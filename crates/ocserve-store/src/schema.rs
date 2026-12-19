@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 /// Bump when the schema changes; refuse to open mismatches with an actionable error
 /// (reliary8/stria pattern: schema.rs user_version gate).
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 const DDL: &str = "
 -- session metadata (no payloads)
@@ -90,6 +90,7 @@ CREATE TABLE msg_part (
 
 CREATE INDEX idx_part_msg ON msg_part(message_id, seq);
 CREATE INDEX idx_part_session ON msg_part(session_id, seq);
+CREATE INDEX idx_part_blob_sha ON msg_part(blob_sha) WHERE blob_sha IS NOT NULL;
 
 -- bounded event ring (never RAM; never unbounded: PLAN §5)
 CREATE TABLE event (
@@ -267,6 +268,7 @@ CREATE TABLE automation (
     status         TEXT NOT NULL DEFAULT 'active',
     next_due_ms    INTEGER,
     run_count      INTEGER NOT NULL DEFAULT 0,
+    remaining_runs INTEGER,
     last_run_at    INTEGER,
     last_outcome   TEXT,
     last_output    TEXT,
@@ -293,6 +295,7 @@ CREATE TABLE blob_meta (
 ) STRICT;
 CREATE INDEX idx_blob_meta_session ON blob_meta(session_id, time_created);
 CREATE INDEX idx_blob_meta_time ON blob_meta(time_created, id);
+CREATE INDEX idx_blob_meta_sha ON blob_meta(sha) WHERE deleted_at IS NULL;
 
 CREATE TABLE env_secret (
     id           TEXT PRIMARY KEY,
@@ -325,6 +328,7 @@ CREATE TABLE space_change (
     value    TEXT,
     PRIMARY KEY (space, revision, key)
 ) STRICT;
+CREATE INDEX idx_space_entry_rev ON space_entry(space, revision);
 
 CREATE TABLE push_settings (
     id           INTEGER PRIMARY KEY CHECK (id = 1),
@@ -338,6 +342,8 @@ CREATE TABLE push_device (
     platform     TEXT NOT NULL,
     callback_url TEXT NOT NULL,
     public_key   TEXT NOT NULL,
+    server_public_key TEXT,
+    server_key_pkcs8  TEXT,
     expires_at   INTEGER NOT NULL,
     settings_json TEXT NOT NULL DEFAULT '{\"default\":\"all\"}',
     paused       INTEGER NOT NULL DEFAULT 0,
@@ -1233,6 +1239,7 @@ CREATE TABLE IF NOT EXISTS session_environment (
                         status         TEXT NOT NULL DEFAULT 'active',
                         next_due_ms    INTEGER,
                         run_count      INTEGER NOT NULL DEFAULT 0,
+                        remaining_runs INTEGER,
                         last_run_at    INTEGER,
                         last_outcome   TEXT,
                         last_output    TEXT,
@@ -1303,6 +1310,8 @@ CREATE TABLE IF NOT EXISTS session_environment (
                         platform     TEXT NOT NULL,
                         callback_url TEXT NOT NULL,
                         public_key   TEXT NOT NULL,
+                        server_public_key TEXT,
+                        server_key_pkcs8  TEXT,
                         expires_at   INTEGER NOT NULL,
                         settings_json TEXT NOT NULL DEFAULT '{\"default\":\"all\"}',
                         paused       INTEGER NOT NULL DEFAULT 0,
@@ -1352,7 +1361,8 @@ CREATE TABLE IF NOT EXISTS session_environment (
                             "SELECT id, session_id, name, prompt, when_json, tz, status, \
                                     next_due_ms, run_count, last_fired_at, last_outcome, \
                                     time_created, time_updated, condition_json, \
-                                    last_message_id FROM schedule",
+                                    last_message_id, ends_at_ms, remaining_runs \
+                               FROM schedule",
                         )?;
                         type LegacyScheduleRow = (
                             String,
@@ -1370,7 +1380,12 @@ CREATE TABLE IF NOT EXISTS session_environment (
                             i64,
                             Option<String>,
                             Option<String>,
+                            Option<i64>,
+                            Option<i64>,
                         );
+                        // Propagate row errors: dropping a malformed row would
+                        // silently discard a user's scheduled wake-up before
+                        // the legacy table is dropped.
                         let rows: Vec<LegacyScheduleRow> = sel
                             .query_map([], |x| {
                                 Ok((
@@ -1389,10 +1404,11 @@ CREATE TABLE IF NOT EXISTS session_environment (
                                     x.get(12)?,
                                     x.get(13)?,
                                     x.get(14)?,
+                                    x.get(15)?,
+                                    x.get(16)?,
                                 ))
                             })?
-                            .filter_map(|r| r.ok())
-                            .collect();
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
                         for r in rows {
                             let (
                                 id,
@@ -1410,13 +1426,17 @@ CREATE TABLE IF NOT EXISTS session_environment (
                                 updated,
                                 _cond,
                                 _lmid,
+                                ends_at,
+                                remaining,
                             ) = r;
                             // schedule `when` is already tagged (at/every/cron); an
                             // untagged `in` (legacy client) becomes an `at` instant.
-                            let trigger: serde_json::Value = serde_json::from_str(&when)
-                                .unwrap_or_else(
-                                    |_| serde_json::json!({"type":"at","at":"in 1 hour"}),
-                                );
+                            let trigger: serde_json::Value =
+                                serde_json::from_str(&when).map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "schedule {id}: invalid when_json ({e}); refusing migration"
+                                    )
+                                })?;
                             let trigger = if trigger.get("type").is_none() {
                                 if let Some(s) = trigger.get("in").and_then(|v| v.as_str()) {
                                     serde_json::json!({"type":"at","at":format!("in {s}")})
@@ -1432,6 +1452,15 @@ CREATE TABLE IF NOT EXISTS session_environment (
                                 } else {
                                     trigger
                                 }
+                            } else if trigger.get("type").and_then(|v| v.as_str()) == Some("in") {
+                                // The internal legacy trigger tag `in` is not
+                                // part of the public Trigger union; migrate to
+                                // an `at` instant preserving the delay text.
+                                let s = trigger
+                                    .get("in")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("1 hour");
+                                serde_json::json!({"type":"at","at":format!("in {s}")})
                             } else {
                                 trigger
                             };
@@ -1460,12 +1489,23 @@ CREATE TABLE IF NOT EXISTS session_environment (
                                 _ => None,
                             };
                             let _ = (&prompt, &when, &_cond, &_lmid, &now);
+                            // A legacy schedule already ended (or had no
+                            // remaining runs) must not wake up forever: carry
+                            // the run bound and map `ends_at_ms` to `expires_at`.
+                            let status = if remaining.is_some_and(|r| r <= 0)
+                                || ends_at.is_some_and(|e| now >= e)
+                            {
+                                "done".to_string()
+                            } else {
+                                status
+                            };
                             conn.execute(
                                 "INSERT OR REPLACE INTO automation \
                                  (id, name, project_id, session_id, directory, trigger_json, tz, \
-                                  action_json, status, next_due_ms, run_count, last_run_at, \
-                                  last_outcome, running, time_created, time_updated) \
-                                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15)",
+                                  action_json, status, next_due_ms, run_count, remaining_runs, \
+                                  last_run_at, last_outcome, running, time_created, time_updated, \
+                                  expires_at) \
+                                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,?15,?16,?17)",
                                 rusqlite::params![
                                     id,
                                     name,
@@ -1476,17 +1516,59 @@ CREATE TABLE IF NOT EXISTS session_environment (
                                     tz,
                                     action.to_string(),
                                     status,
-                                    next_due,
+                                    if status == "done" { None } else { next_due },
                                     runs,
+                                    remaining,
                                     fired,
                                     outcome_v2,
                                     created,
                                     updated,
+                                    ends_at,
                                 ],
                             )?;
                         }
                         conn.execute_batch("DROP TABLE schedule;")?;
                     }
+                }
+                22 => {
+                    // v22->v23: add persisted per-device push server key,
+                    // legacy schedule remaining-run bound on automation, and
+                    // indexes used by blob refcount/delete and space paging.
+                    // Column adds are guarded (idempotent after rewinds).
+                    for (table, column, ddl) in [
+                        (
+                            "automation",
+                            "remaining_runs",
+                            "ALTER TABLE automation ADD COLUMN remaining_runs INTEGER;",
+                        ),
+                        (
+                            "push_device",
+                            "server_public_key",
+                            "ALTER TABLE push_device ADD COLUMN server_public_key TEXT;",
+                        ),
+                        (
+                            "push_device",
+                            "server_key_pkcs8",
+                            "ALTER TABLE push_device ADD COLUMN server_key_pkcs8 TEXT;",
+                        ),
+                    ] {
+                        let exists: bool = conn
+                            .prepare(&format!("PRAGMA table_info({table})"))?
+                            .query_map([], |r| r.get::<_, String>(1))?
+                            .filter_map(|r| r.ok())
+                            .any(|c| c == column);
+                        if !exists {
+                            conn.execute_batch(ddl)?;
+                        }
+                    }
+                    conn.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_blob_meta_sha
+                            ON blob_meta(sha) WHERE deleted_at IS NULL;
+                         CREATE INDEX IF NOT EXISTS idx_part_blob_sha
+                            ON msg_part(blob_sha) WHERE blob_sha IS NOT NULL;
+                         CREATE INDEX IF NOT EXISTS idx_space_entry_rev
+                            ON space_entry(space, revision);",
+                    )?;
                 }
                 other => {
                     bail!(
@@ -2235,5 +2317,183 @@ mod sa_search {
         // fts optimize ran without error and search still works
         let hits = crate::search_parts(&p, "needle", None, 10, 0).unwrap();
         assert_eq!(hits.0.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod v22_migration_tests {
+    use super::*;
+    use crate::pragma;
+
+    /// v21 schedule rows (including the internal `in` tag) convert to
+    /// automation rows with the same id/name/tz/due and a valid Trigger.
+    #[test]
+    fn v21_schedule_rows_convert_to_automation() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.db");
+        let conn = pragma::create_new(&p).unwrap();
+        migrate(&conn).unwrap();
+        // Simulate a v21 DB: drop v22 tables and recreate the legacy schedule.
+        conn.execute_batch(
+            "DROP TABLE automation;
+             CREATE TABLE schedule (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                name TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL,
+                when_json TEXT NOT NULL, tz TEXT NOT NULL DEFAULT '',
+                condition_json TEXT, ends_json TEXT,
+                status TEXT NOT NULL DEFAULT 'active', next_due_ms INTEGER,
+                ends_at_ms INTEGER, remaining_runs INTEGER,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+                last_fired_at INTEGER, last_outcome TEXT,
+                checks INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0,
+                retry_at INTEGER, last_message_id TEXT
+             ) STRICT;
+             INSERT INTO session (id, project_id, directory, path, slug, title, version,
+                time_created, time_updated)
+                VALUES ('ses_old','global','/w','s','s','t','1',1,1);
+             INSERT INTO schedule (id, session_id, name, prompt, when_json, tz, status,
+                next_due_ms, run_count, time_created, time_updated)
+                VALUES ('sch_1','ses_old','nightly','do it',
+                        '{\"type\":\"in\",\"in\":\"10 minutes\"}',
+                        'UTC','active',1790000000000,2,100,100);
+             PRAGMA user_version = 21;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let (id, name, trigger, status, runs): (String, String, String, String, i64) = conn
+            .query_row(
+                "SELECT id, name, trigger_json, status, run_count FROM automation",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(id, "sch_1");
+        assert_eq!(name, "nightly");
+        assert_eq!(status, "active");
+        assert_eq!(runs, 2);
+        let t: serde_json::Value = serde_json::from_str(&trigger).unwrap();
+        assert_eq!(t["type"], "at", "internal `in` tag migrates to at");
+        assert_eq!(t["at"], "in 10 minutes");
+        let has_schedule: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='schedule'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_schedule, 0, "legacy table dropped");
+    }
+}
+
+#[cfg(test)]
+mod v21_bounds_migration_tests {
+    use super::*;
+    use crate::pragma;
+
+    #[test]
+    fn migration_preserves_bounds_and_marks_ended_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bounds.db");
+        let conn = pragma::create_new(&p).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE automation;
+             CREATE TABLE schedule (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                name TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL,
+                when_json TEXT NOT NULL, tz TEXT NOT NULL DEFAULT '',
+                condition_json TEXT, ends_json TEXT,
+                status TEXT NOT NULL DEFAULT 'active', next_due_ms INTEGER,
+                ends_at_ms INTEGER, remaining_runs INTEGER,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+                last_fired_at INTEGER, last_outcome TEXT,
+                checks INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0,
+                retry_at INTEGER, last_message_id TEXT
+             ) STRICT;
+             INSERT INTO session (id, project_id, directory, path, slug, title, version,
+                time_created, time_updated)
+                VALUES ('ses_old','global','/w','s','s','t','1',1,1);
+             INSERT INTO schedule (id, session_id, name, prompt, when_json, tz, status,
+                next_due_ms, run_count, time_created, time_updated, ends_at_ms, remaining_runs)
+                VALUES ('sch_live','ses_old','live','do it',
+                        '{\"type\":\"every\",\"every\":\"1 hour\"}',
+                        'UTC','active',4102444800000,0,100,100,NULL,3);
+             INSERT INTO schedule (id, session_id, name, prompt, when_json, tz, status,
+                next_due_ms, run_count, time_created, time_updated, ends_at_ms, remaining_runs)
+                VALUES ('sch_done','ses_old','done','do it',
+                        '{\"type\":\"every\",\"every\":\"1 hour\"}',
+                        'UTC','active',1790000000000,1,100,100,1,1);
+             PRAGMA user_version = 21;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let (live_status, live_remaining, live_expires): (String, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, remaining_runs, expires_at FROM automation WHERE id='sch_live'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(live_status, "active");
+        assert_eq!(live_remaining, Some(3), "remaining_runs carried");
+        assert_eq!(live_expires, None);
+        let (done_status, done_remaining, done_expires): (String, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, remaining_runs, expires_at FROM automation WHERE id='sch_done'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(done_status, "done", "ended schedule does not wake forever");
+        assert_eq!(done_remaining, Some(1));
+        assert_eq!(done_expires, Some(1), "ends_at_ms mapped to expires_at");
+    }
+
+    #[test]
+    fn migration_rejects_corrupt_when_json_without_dropping_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("corrupt.db");
+        let conn = pragma::create_new(&p).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE automation;
+             CREATE TABLE schedule (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+                name TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL,
+                when_json TEXT NOT NULL, tz TEXT NOT NULL DEFAULT '',
+                condition_json TEXT, ends_json TEXT,
+                status TEXT NOT NULL DEFAULT 'active', next_due_ms INTEGER,
+                ends_at_ms INTEGER, remaining_runs INTEGER,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+                last_fired_at INTEGER, last_outcome TEXT,
+                checks INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0,
+                retry_at INTEGER, last_message_id TEXT
+             ) STRICT;
+             INSERT INTO session (id, project_id, directory, path, slug, title, version,
+                time_created, time_updated)
+                VALUES ('ses_old','global','/w','s','s','t','1',1,1);
+             INSERT INTO schedule (id, session_id, name, prompt, when_json, tz, status,
+                next_due_ms, run_count, time_created, time_updated)
+                VALUES ('sch_bad','ses_old','bad','do it','{not-json','UTC','active',1,0,100,100);
+             PRAGMA user_version = 21;",
+        )
+        .unwrap();
+        assert!(
+            migrate(&conn).is_err(),
+            "corrupt when_json aborts migration"
+        );
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM schedule", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "corrupt row did not get silently dropped");
     }
 }

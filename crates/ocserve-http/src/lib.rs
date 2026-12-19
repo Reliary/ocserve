@@ -384,6 +384,26 @@ pub enum HttpError {
     },
 }
 
+impl std::fmt::Debug for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HttpError::Api(e) => write!(f, "Api({} {}: {})", e.status.as_u16(), e.name, e.message),
+            HttpError::Tagged { status, tag } => write!(f, "Tagged({} {tag})", status.as_u16()),
+            HttpError::Query { message } => write!(f, "Query({message})"),
+            HttpError::Payload { message } => write!(f, "Payload({message})"),
+            HttpError::Params { message } => write!(f, "Params({message})"),
+            HttpError::TaggedData {
+                status,
+                tag,
+                fields,
+            } => {
+                write!(f, "TaggedData({} {tag}: {fields})", status.as_u16())
+            }
+            HttpError::EmptyBody { status } => write!(f, "EmptyBody({})", status.as_u16()),
+        }
+    }
+}
+
 impl From<ApiError> for HttpError {
     fn from(e: ApiError) -> Self {
         HttpError::Api(e)
@@ -6772,7 +6792,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/experimental/blob",
-            get(v2_263::blob_list).post(v2_263::blob_create),
+            get(v2_263::blob_list)
+                .post(v2_263::blob_create)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route(
             "/api/experimental/blob/{blobID}",
@@ -6878,6 +6900,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/experimental/session/{sessionID}/context/raw",
             get(v2_263::session_context_raw),
+        )
+        .route(
+            "/api/experimental/skill/{skillID}/file",
+            get(v2_263::skill_file_empty),
+        )
+        .route(
+            "/api/experimental/skill/{skillID}/file/",
+            get(v2_263::skill_file_empty),
         )
         .route(
             "/api/experimental/skill/{skillID}/file/{*path}",
@@ -7309,6 +7339,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         // had auth outer, which 401'd preflights; browsers send no
         // credentials on preflight, so every browser client broke under
         // password mode. Probed upstream: preflight → 204, no auth.)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            v2_263::upload_gate,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::ui::cors_gate,

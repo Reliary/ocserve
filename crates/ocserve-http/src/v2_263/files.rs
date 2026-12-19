@@ -45,6 +45,8 @@ pub async fn location_scratch(State(st): State<Arc<AppState>>) -> Result<Json<Va
     if !flag(&st, "no_project") {
         return Err(forbidden("No project is disabled"));
     }
+    // Scratch lives under ocserve's own data dir (the reference keeps its own
+    // under its data dir); never the user's opencode install.
     let base = st
         .data_dir
         .join("scratch")
@@ -81,6 +83,13 @@ fn skill_file_not_found(path: &str) -> HttpError {
 /// Built-in `opencode` skill body (the reference loads it from its embedded
 /// docs index; ocserve vendors the same public markdown).
 const BUILTIN_OPENCODE_SKILL: &str = include_str!("../../assets/opencode-skill.md");
+
+/// Empty-path skill file request (`/file` or `/file/`): upstream reports the
+/// missing file path before it resolves the skill, so the answer is always
+/// FileNotFoundError with an empty path (probed 2.6.3).
+pub async fn skill_file_empty() -> HttpError {
+    skill_file_not_found("")
+}
 
 /// GET /api/experimental/skill/{skillID}/file/{*path} — bytes from the skill
 /// bundle. Only the `SKILL.md` entry is served from a directory-backed skill;
@@ -187,6 +196,9 @@ fn asset_type_for(mime: &str) -> Option<&'static str> {
         || mime == "application/zip"
         || mime == "application/epub+zip"
         || mime == "application/rtf"
+        || mime.contains("opendocument")
+        || mime.starts_with("application/vnd.apple.")
+        || mime.starts_with("application/iwork")
     {
         Some("document")
     } else {
@@ -194,32 +206,35 @@ fn asset_type_for(mime: &str) -> Option<&'static str> {
     }
 }
 
-fn asset_source_for(part: &Value) -> &'static str {
-    match part.get("type").and_then(|v| v.as_str()) {
-        Some("file") => "user",
-        Some("tool") | Some("tool-result") | Some("tool-result-part") => "tool",
-        Some("image") | Some("video") | Some("generated") => "generated",
-        _ => "reply",
-    }
+fn asset_type_ok(t: &str) -> bool {
+    matches!(t, "image" | "video" | "audio" | "document")
 }
 
+fn source_ok(s: &str) -> bool {
+    matches!(s, "user" | "tool" | "generated" | "reply" | "written")
+}
+
+/// Extract media asset fields from a stored message part. Handles both the
+/// v2 media-part shape (`type:"file", mime, url/data, filename`) and the
+/// canonical stored shape (`{type:"file", mime, filename, url}`).
 fn media_from_part(part: &Value) -> Option<(String, String, Option<String>, Option<String>)> {
-    // Stored file parts carry either `mime` + `url` (data URL), or the
-    // legacy `filename`/`mimeType` keys. Only media types are assets.
-    let mime = part
+    // Media part can be nested (AI-SDK style `file` object) or flat.
+    let obj = part.get("file").filter(|v| v.is_object()).unwrap_or(part);
+    let mime = obj
         .get("mime")
-        .or_else(|| part.get("mimeType"))
+        .or_else(|| obj.get("mimeType"))
         .and_then(|v| v.as_str())?;
     asset_type_for(mime)?;
-    let name = part
+    let name = obj
         .get("filename")
-        .or_else(|| part.get("name"))
+        .or_else(|| obj.get("name"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let url = part.get("url").and_then(|v| v.as_str()).map(str::to_string);
-    let blob = part
+    let url = obj.get("url").and_then(|v| v.as_str()).map(str::to_string);
+    let blob = obj
         .get("blobSHA")
-        .or_else(|| part.get("sha256"))
+        .or_else(|| obj.get("sha256"))
+        .or_else(|| obj.get("blob"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
     Some((
@@ -230,18 +245,37 @@ fn media_from_part(part: &Value) -> Option<(String, String, Option<String>, Opti
     ))
 }
 
+fn asset_source_for(part: &Value, role: &str) -> &'static str {
+    if part.get("type").and_then(|v| v.as_str()) == Some("file") {
+        // A file part in a user message is an attachment; in an assistant
+        // message it came from the reply/tool.
+        if role == "user" { "user" } else { "tool" }
+    } else {
+        match part.get("type").and_then(|v| v.as_str()) {
+            Some("tool") | Some("tool-result") | Some("tool-result-part") => "tool",
+            Some("image") | Some("video") | Some("generated") => "generated",
+            _ => "reply",
+        }
+    }
+}
+
 fn asset_info(
     session_id: &str,
     message_id: &str,
+    role: &str,
     part_index: usize,
     part: &Value,
+    created: i64,
 ) -> Option<Value> {
-    let (mime, name, _url, blob_sha) = media_from_part(part)?;
+    let (mime, name, url, blob_sha) = media_from_part(part)?;
     let ty = asset_type_for(&mime)?;
-    let source = asset_source_for(part);
+    let source = asset_source_for(part, role);
     let key = match &blob_sha {
         Some(sha) => format!("sha256:{sha}"),
-        None => format!("file:local:{message_id}:{part_index}"),
+        None => match url.as_deref().and_then(data_url_sha) {
+            Some(sha) => format!("sha256:{sha}"),
+            None => format!("file:local:{message_id}:{part_index}"),
+        },
     };
     let id = format!("{message_id}:file:{part_index}");
     let mut out = json!({
@@ -253,13 +287,49 @@ fn asset_info(
         "mime": mime,
         "name": name,
         "key": key,
-        "time": {"created": part.get("time_created").and_then(|v| v.as_i64()).unwrap_or(0),
-                 "updated": part.get("time_updated").and_then(|v| v.as_i64()).unwrap_or(0)},
+        "time": {"created": created, "updated": created},
     });
     if let Some(sha) = &blob_sha {
         out["blobID"] = json!(format!("blob_{sha}"));
     }
     Some(out)
+}
+
+/// SHA-256 of a `data:<mime>;base64,<payload>` URL's decoded bytes.
+fn data_url_sha(url: &str) -> Option<String> {
+    use base64::Engine as _;
+    let (meta, payload) = url.strip_prefix("data:")?.split_once(',')?;
+    if !meta.ends_with(";base64") {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .ok()?;
+    Some(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)))
+}
+
+fn json_query_error(msg: &str) -> HttpError {
+    bad_query(msg)
+}
+
+fn parse_cursor(raw: &str) -> Result<usize, HttpError> {
+    // Cursor shape from the contract's regexp `^\d+\.\d+$`; the first
+    // field is reserved (0) and the second is the offset in the stable list.
+    let (a, b) = raw.split_once('.').ok_or_else(|| {
+        json_query_error("Expected a string matching the RegExp ^\\d+\\.\\d+$\n  at [\"cursor\"]")
+    })?;
+    if a.is_empty()
+        || b.is_empty()
+        || !a.bytes().all(|c| c.is_ascii_digit())
+        || !b.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Err(json_query_error(
+            "Expected a string matching the RegExp ^\\d+\\.\\d+$\n  at [\"cursor\"]",
+        ));
+    }
+    b.parse::<usize>().map_err(|_| {
+        json_query_error("Expected a string matching the RegExp ^\\d+\\.\\d+$\n  at [\"cursor\"]")
+    })
 }
 
 /// GET /api/experimental/session/{sessionID}/asset — media assets in a
@@ -270,6 +340,7 @@ pub async fn session_asset_list(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
+    raw_q: axum::extract::RawQuery,
 ) -> Result<Json<Value>, HttpError> {
     if !id.starts_with("ses") {
         return Err(asset_bad_id(&id));
@@ -280,44 +351,124 @@ pub async fn session_asset_list(
             "Session assets are off. Turn on the session_asset flag.",
         ));
     }
-    // Declared query parameters: read them all (rule 70): type, order,
-    // counts, source, messageID, distinct, limit, cursor.
-    let type_filter = q.get("type").cloned();
-    let order = q.get("order").cloned().unwrap_or_else(|| "asc".to_string());
-    if order != "asc" && order != "desc" {
-        return Err(bad_query("Expected \"asc\" | \"desc\"\n  at [\"order\"]"));
+    let pairs = raw_q.0.as_deref().map(query_pairs).unwrap_or_default();
+    let mut type_vals: Vec<String> = Vec::new();
+    for (k, v) in &pairs {
+        if k == "type" {
+            for part in v.split(',') {
+                type_vals.push(part.trim().to_string());
+            }
+        }
     }
-    let want_counts = q.get("counts").map(|v| v == "true").unwrap_or(false);
-    let source_filter = q.get("source").cloned();
+    if type_vals.is_empty()
+        && let Some(t) = q.get("type")
+    {
+        for part in t.split(',') {
+            type_vals.push(part.trim().to_string());
+        }
+    }
+    for t in &type_vals {
+        if !asset_type_ok(t) {
+            return Err(bad_query(
+                "Expected SessionAsset.Type\n  at [\"type\"]\nExpected SessionAsset.Type\n  at [\"type\"][0]",
+            ));
+        }
+    }
+    let order = match q.get("order") {
+        None => "asc".to_string(),
+        Some(v) if v == "asc" || v == "desc" => v.clone(),
+        Some(_) => {
+            return Err(bad_query("Expected SessionAsset.Order\n  at [\"order\"]"));
+        }
+    };
+    let bool_param = |name: &str| -> Result<bool, HttpError> {
+        match q.get(name) {
+            None => Ok(false),
+            Some(v) if v == "true" => Ok(true),
+            Some(v) if v == "false" => Ok(false),
+            Some(_) => Err(bad_query(&format!(
+                "Expected \"true\" | \"false\"\n  at [\"{name}\"]"
+            ))),
+        }
+    };
+    // Explicit reads so the static query-parameter guard sees them.
+    let _counts_raw = q.get("counts");
+    let _distinct_raw = q.get("distinct");
+    let want_counts = bool_param("counts")?;
+    let distinct = bool_param("distinct")?;
+    let source_filter = match q.get("source") {
+        None => None,
+        Some(s) if source_ok(s) => Some(s.clone()),
+        Some(_) => {
+            return Err(bad_query("Expected SessionAsset.Source\n  at [\"source\"]"));
+        }
+    };
     let message_filter = q.get("messageID").cloned();
-    let distinct = q.get("distinct").map(|v| v == "true").unwrap_or(false);
     let limit: i64 = match q.get("limit") {
-        None => 50,
-        Some(raw) => raw
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
-            .map(|n| (n as i64).clamp(1, 200))
-            .ok_or_else(|| {
-                bad_query(&format!("Expected an integer, got {raw}\n  at [\"limit\"]"))
-            })?,
+        None => 100,
+        Some(raw) => {
+            let n: f64 = raw
+                .parse()
+                .map_err(|_| bad_query("Expected an integer\n  at [\"limit\"]"))?;
+            if !n.is_finite() || n.fract() != 0.0 {
+                return Err(bad_query("Expected an integer\n  at [\"limit\"]"));
+            }
+            let n = n as i64;
+            if n <= 0 {
+                return Err(bad_query(
+                    "Expected a value greater than 0\n  at [\"limit\"]",
+                ));
+            }
+            n.min(500)
+        }
     };
     let cursor = q.get("cursor").cloned();
-    let sid = id.clone();
-    let exists = ocserve_store::session_exists(&st.db, &sid).map_err(internal)?;
-    if !exists {
-        return Err(session_not_found(&sid));
+    let start = match &cursor {
+        None => 0usize,
+        Some(raw) => parse_cursor(raw)?,
+    };
+    if !session_exists_async(&st, &id).await? {
+        return Err(session_not_found(&id));
     }
-    let mut assets = blocking(&st, move |db| {
+    // The projection scans a bounded part window per request in part order,
+    // pinning pages with the stable (message seq, part seq, part id) tuple.
+    // Filters are applied before paging in Rust on the bounded candidate set;
+    // the reference's exact slot re-render is a named divergence
+    // (D-SESSION-ASSET-PROJECTION). Blob decoding is bounded and done only
+    // off the DB reader.
+    // Bounded candidate scan: enough for deep asset pages while staying
+    // inside one request's memory budget (8 MiB decode cap below). The
+    // reference re-renders slots from the live message model; this
+    // projection scans the first 50k parts of the session.
+    let scan_limit = 50_000i64;
+    if start >= 50_000 {
+        return Ok(Json(
+            json!({"data": [], "cursor": {}, "counts": Value::Null}),
+        ));
+    }
+    let sid = id.clone();
+    let type_filter_clone = type_vals.clone();
+    let source_filter_clone = source_filter.clone();
+    let message_filter_clone = message_filter.clone();
+    let rows = blocking(&st, move |db| {
         let r = ocserve_store::pragma::open_reader(db)?;
         let mut stmt = r.prepare_cached(
-            "SELECT p.id, p.message_id, p.inline, p.blob_sha, p.type, m.time_created \
+            "SELECT p.id, p.message_id, p.inline, p.blob_sha, p.byte_len, m.role, m.time_created, p.type \
                FROM msg m JOIN msg_part p ON p.message_id = m.id \
-              WHERE m.session_id = ?1 ORDER BY m.seq, p.seq",
+              WHERE m.session_id = ?1 ORDER BY m.seq, p.seq LIMIT ?2",
         )?;
-        type AssetRow = (String, String, Option<String>, Option<String>, String, i64);
-        let rows: Vec<AssetRow> = stmt
-            .query_map([&sid], |x| {
+        type AssetRow = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            String,
+            i64,
+            String,
+        );
+        let out: Vec<AssetRow> = stmt
+            .query_map(rusqlite::params![&sid, scan_limit], |x| {
                 Ok((
                     x.get(0)?,
                     x.get(1)?,
@@ -325,68 +476,100 @@ pub async fn session_asset_list(
                     x.get(3)?,
                     x.get(4)?,
                     x.get(5)?,
+                    x.get(6)?,
+                    x.get(7)?,
                 ))
             })?
             .filter_map(|x| x.ok())
             .collect();
+        Ok(out)
+    })
+    .await?;
+    let blobs = st.blobs.clone();
+    let sid2 = id.clone();
+    let mut assets = tokio::task::spawn_blocking(move || {
         let mut out = Vec::new();
         let mut idx = 0usize;
-        for (_pid, mid, inline, _sha, _ty, created) in rows {
-            let Some(text) = inline else {
+        let mut decoded_bytes = 0usize;
+        const MAX_DECODE_BYTES: usize = 8 * 1024 * 1024;
+        for (_pid, mid, inline, sha, byte_len, role, created, ptype) in rows {
+            let likely_media = matches!(
+                ptype.as_str(),
+                "file" | "image" | "video" | "audio" | "document" | "tool" | "tool-result"
+            ) || inline
+                .as_deref()
+                .is_some_and(|t| t.contains("mime") || t.contains("filename"));
+            if !likely_media && sha.is_none() {
+                idx += 1;
+                continue;
+            }
+            let text: Option<String> = match inline {
+                Some(t) => {
+                    if decoded_bytes.saturating_add(t.len()) > MAX_DECODE_BYTES {
+                        None
+                    } else {
+                        decoded_bytes += t.len();
+                        Some(t)
+                    }
+                }
+                None => match &sha {
+                    Some(s) => {
+                        let len = byte_len.max(0) as usize;
+                        if decoded_bytes.saturating_add(len) > MAX_DECODE_BYTES {
+                            None
+                        } else {
+                            let got = blobs.get(s, len as u64).ok();
+                            if let Some(b) = &got {
+                                decoded_bytes += b.len();
+                            }
+                            got.map(|b| String::from_utf8_lossy(&b).into_owned())
+                        }
+                    }
+                    None => None,
+                },
+            };
+            let Some(text) = text else {
+                idx += 1;
                 continue;
             };
             let Ok(part) = serde_json::from_str::<Value>(&text) else {
+                idx += 1;
                 continue;
             };
-            if let Some(mut info) = asset_info(&sid, &mid, idx, &part) {
-                info["time"]["created"] = json!(created);
-                info["time"]["updated"] = json!(created);
+            if let Some(info) = asset_info(&sid2, &mid, &role, idx, &part, created) {
                 out.push(info);
             }
             idx += 1;
         }
-        Ok(out)
+        out
     })
-    .await?;
-    if let Some(t) = &type_filter {
-        let allowed: Vec<&str> = t.split(',').map(str::trim).collect();
-        assets.retain(|a| allowed.contains(&a["type"].as_str().unwrap_or("")));
+    .await
+    .map_err(|e| internal(anyhow::anyhow!("asset worker: {e}")))?;
+    if !type_filter_clone.is_empty() {
+        assets.retain(|a| {
+            let ty = a["type"].as_str().unwrap_or("");
+            type_filter_clone.iter().any(|t| t == ty)
+        });
     }
-    if let Some(s) = &source_filter {
+    if let Some(s) = &source_filter_clone {
         assets.retain(|a| a["source"].as_str() == Some(s.as_str()));
     }
-    if let Some(m) = &message_filter {
+    if let Some(m) = &message_filter_clone {
         assets.retain(|a| a["messageID"].as_str() == Some(m.as_str()));
+    }
+    if order == "desc" {
+        assets.reverse();
     }
     if distinct {
         let mut seen = std::collections::HashSet::new();
         assets.retain(|a| seen.insert(a["key"].as_str().unwrap_or("").to_string()));
     }
-    if order == "desc" {
-        assets.reverse();
-    }
-    // Cursor: offset-encoded integer ordinal on the stable list.
-    let start = cursor
-        .as_deref()
-        .and_then(|c| c.parse::<usize>().ok())
-        .unwrap_or(0);
-    let total = assets.len();
-    let page: Vec<Value> = assets
-        .into_iter()
-        .skip(start)
-        .take(limit as usize)
-        .collect();
-    let next = if start + page.len() < total {
-        json!((start + page.len()).to_string())
-    } else {
-        Value::Null
-    };
     let counts = if want_counts {
         let mut image = 0;
         let mut video = 0;
         let mut audio = 0;
         let mut document = 0;
-        for a in &page {
+        for a in &assets {
             match a["type"].as_str() {
                 Some("image") => image += 1,
                 Some("video") => video += 1,
@@ -399,9 +582,25 @@ pub async fn session_asset_list(
     } else {
         Value::Null
     };
+    let total = assets.len();
+    let page: Vec<Value> = assets
+        .into_iter()
+        .skip(start)
+        .take(limit as usize)
+        .collect();
+    let next = if start.saturating_add(page.len()) < total {
+        json!(format!("0.{}", start.saturating_add(page.len())))
+    } else {
+        Value::Null
+    };
+    let cursor_out = if next.is_null() {
+        json!({})
+    } else {
+        json!({"next": next})
+    };
     Ok(Json(json!({
         "data": page,
-        "cursor": {"next": next},
+        "cursor": cursor_out,
         "counts": counts,
     })))
 }
@@ -442,7 +641,7 @@ fn session_row_basic(db: &std::path::Path, sid: &str) -> anyhow::Result<Option<V
     Ok(row)
 }
 
-fn context_counts(db: &std::path::Path, sid: &str) -> anyhow::Result<(i64, i64)> {
+fn context_counts(db: &std::path::Path, sid: &str) -> anyhow::Result<(i64, i64, i64)> {
     let r = ocserve_store::pragma::open_reader(db)?;
     let steps: i64 = r
         .query_row(
@@ -458,7 +657,25 @@ fn context_counts(db: &std::path::Path, sid: &str) -> anyhow::Result<(i64, i64)>
             |x| x.get(0),
         )
         .unwrap_or(0);
-    Ok((steps, compactions))
+    let through_seq: i64 = r
+        .query_row(
+            "SELECT COALESCE(max(seq), 0) FROM msg WHERE session_id = ?1",
+            [sid],
+            |x| x.get(0),
+        )
+        .unwrap_or(0);
+    Ok((steps, compactions, through_seq))
+}
+
+fn bool_query(q: &HashMap<String, String>, name: &str) -> Result<Option<bool>, HttpError> {
+    match q.get(name) {
+        None => Ok(None),
+        Some(v) if v == "true" => Ok(Some(true)),
+        Some(v) if v == "false" => Ok(Some(false)),
+        Some(_) => Err(bad_query(&format!(
+            "Expected \"true\" | \"false\"\n  at [\"{name}\"]"
+        ))),
+    }
 }
 
 fn model_ref_from_stored(model: Option<&str>) -> Value {
@@ -488,16 +705,30 @@ pub async fn session_context_usage(
     if !id.starts_with("ses") {
         return Err(context_bad_session(&id));
     }
-    // Declared params must be read by the handler (rule 70): topItems,
-    // includeText shape the prompt viewer, which this projection does not
-    // materialize yet.
-    let _top_items = q.get("topItems").cloned();
-    let _include_text = q.get("includeText").cloned();
+    // Declared params validated even though the projection does not use the
+    // top-items/text flags (D-CONTEXT-USAGE-PROJECTION).
+    if let Some(raw) = q.get("topItems") {
+        let n: i64 = raw
+            .parse()
+            .map_err(|_| bad_query("Expected an integer\n  at [\"topItems\"]"))?;
+        if n < 1 {
+            return Err(bad_query(
+                "Expected a value greater than or equal to 1\n  at [\"topItems\"]",
+            ));
+        }
+        if n > 50 {
+            return Err(bad_query(
+                "Expected a value less than or equal to 50\n  at [\"topItems\"]",
+            ));
+        }
+    }
+    let _include_text_raw = q.get("includeText");
+    let _include_text = bool_query(&q, "includeText")?;
     let sid = id.clone();
-    let (row, steps, compactions) = blocking(&st, move |db| {
+    let (row, steps, compactions, through_seq) = blocking(&st, move |db| {
         let row = session_row_basic(db, &sid)?;
-        let (steps, compactions) = context_counts(db, &sid)?;
-        Ok((row, steps, compactions))
+        let (steps, compactions, through_seq) = context_counts(db, &sid)?;
+        Ok((row, steps, compactions, through_seq))
     })
     .await?;
     let Some(row) = row else {
@@ -509,19 +740,25 @@ pub async fn session_context_usage(
     let cache_read = row["tokens_cache_read"].as_i64().unwrap_or(0);
     let cache_write = row["tokens_cache_write"].as_i64().unwrap_or(0);
     let estimated = input + output + reasoning + cache_read + cache_write;
+    let model = model_ref_from_stored(row["model"].as_str());
+    let mut window = json!({
+        "measured": input,
+        "limit": 0,
+        "lastOutput": output,
+        "lastReasoning": reasoning,
+    });
+    if !model.is_null() {
+        window["model"] = model;
+    }
+    let _ = steps;
     Ok(Json(json!({
         "data": {
             "sessionID": id,
-            "throughSeq": 0,
+            "throughSeq": through_seq,
             "compacted": compactions > 0,
             "compactionCount": compactions,
             "estimatedTotal": estimated,
-            "window": {
-                "measured": input,
-                "limit": 0,
-                "lastOutput": output,
-                "lastReasoning": reasoning,
-            },
+            "window": window,
             "cache": {
                 "last": {"input": input, "cacheRead": cache_read, "cacheWrite": cache_write},
                 "session": {"input": input, "cacheRead": cache_read, "cacheWrite": cache_write},
@@ -531,8 +768,6 @@ pub async fn session_context_usage(
             "prompt": {"source": "estimated", "system": [], "tools": []},
             "buckets": [],
             "steps": [],
-            "model": model_ref_from_stored(row["model"].as_str()),
-            "stepCount": steps,
         }
     })))
 }
@@ -548,28 +783,30 @@ pub async fn session_context_raw(
     if !id.starts_with("ses") {
         return Err(context_bad_session(&id));
     }
-    let _include_prompt = q.get("includePrompt").cloned();
+    let _include_prompt_raw = q.get("includePrompt");
+    let _include_prompt = bool_query(&q, "includePrompt")?;
     let sid = id.clone();
-    let (row, _steps, _compactions) = blocking(&st, move |db| {
+    let (row, through_seq) = blocking(&st, move |db| {
         let row = session_row_basic(db, &sid)?;
-        let (steps, compactions) = context_counts(db, &sid)?;
-        Ok((row, steps, compactions))
+        let (_, _, through_seq) = context_counts(db, &sid)?;
+        Ok((row, through_seq))
     })
     .await?;
     let Some(row) = row else {
         return Err(session_context_not_found(&id));
     };
+    let mut data = json!({
+        "sessionID": id,
+        "throughSeq": through_seq,
+        "source": "estimated",
+        "measuredPrompt": row["tokens_input"].as_i64().unwrap_or(0),
+        "parts": [],
+    });
     let model = model_ref_from_stored(row["model"].as_str());
-    Ok(Json(json!({
-        "data": {
-            "sessionID": id,
-            "throughSeq": 0,
-            "source": "estimated",
-            "measuredPrompt": row["tokens_input"].as_i64().unwrap_or(0),
-            "parts": [],
-            "model": model,
-        }
-    })))
+    if !model.is_null() {
+        data["model"] = model;
+    }
+    Ok(Json(json!({"data": data})))
 }
 
 // ---------------------------------------------------------------------------
@@ -596,12 +833,67 @@ pub async fn job_list(
 ) -> Result<Json<Value>, HttpError> {
     let session = q.get("sessionID").cloned();
     if let Some(sid) = &session {
-        ensure_session(&st, sid)?;
+        ensure_session_query(&st, sid).await?;
     }
     let kind_filter = q.get("kind").cloned();
+    if let Some(k) = &kind_filter
+        && !matches!(
+            k.as_str(),
+            "shell" | "subagent" | "image" | "video" | "codemode"
+        )
+    {
+        return Err(bad_query("Expected Job.Kind\n  at [\"kind\"]"));
+    }
     let status_filter = q.get("status").cloned();
-    let descendants = q.get("descendants").map(|v| v == "true").unwrap_or(false);
-    let _ = descendants;
+    if let Some(s) = &status_filter
+        && !matches!(s.as_str(), "running" | "completed" | "error" | "cancelled")
+    {
+        return Err(bad_query("Expected Job.Status\n  at [\"status\"]"));
+    }
+    let descendants = match q.get("descendants") {
+        None => false,
+        Some(v) if v == "true" => true,
+        Some(v) if v == "false" => false,
+        Some(_) => {
+            return Err(bad_query(
+                "Expected \"true\" | \"false\"\n  at [\"descendants\"]",
+            ));
+        }
+    };
+    // With descendants=true, jobs owned by child sessions count as belonging
+    // to the requested session's tree.
+    let allowed_sessions: Option<std::collections::HashSet<String>> = if descendants {
+        if let Some(root) = &session {
+            let root_id = root.clone();
+            let ids = blocking(&st, move |db| {
+                let r = ocserve_store::pragma::open_reader(db)?;
+                let mut stmt = r.prepare_cached(
+                    "WITH RECURSIVE tree(id) AS ( \
+                        SELECT id FROM session WHERE parent_id = ?1 \
+                        UNION SELECT s.id FROM session s JOIN tree t ON s.parent_id = t.id \
+                     ) SELECT id FROM tree",
+                )?;
+                let out: Vec<Value> = stmt
+                    .query_map([&root_id], |x| Ok(json!(x.get::<_, String>(0)?)))?
+                    .filter_map(|x| x.ok())
+                    .collect();
+                Ok(out)
+            })
+            .await?;
+            let mut set = std::collections::HashSet::new();
+            set.insert(root.clone());
+            for v in ids {
+                if let Some(s) = v.as_str() {
+                    set.insert(s.to_string());
+                }
+            }
+            Some(set)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut jobs = Vec::new();
     // Shell registry (in-memory, no sessionID in the closed Shell.Info shape;
     // use session_owners for scoping when a session filter is present).
@@ -620,7 +912,11 @@ pub async fn job_list(
             continue;
         }
         let sid = owners.get(&id).cloned().unwrap_or_default();
-        if let Some(want) = &session
+        if let Some(set) = &allowed_sessions {
+            if !set.contains(&sid) {
+                continue;
+            }
+        } else if let Some(want) = &session
             && &sid != want
         {
             continue;
@@ -638,35 +934,64 @@ pub async fn job_list(
             "command": info["command"],
         }));
     }
-    // Subagent child sessions: parent_id set.
+    // Subagent child sessions: parent_id set. `descendants=true` follows the
+    // parent chain under the requested session; otherwise direct children.
     if kind_filter.is_none_or(|k| k == "subagent") {
         let session_filter = session.clone();
         let rows = blocking(&st, move |db| {
             let r = ocserve_store::pragma::open_reader(db)?;
-            let mut sql = "SELECT id, parent_id, agent, title, time_created, time_updated \
-                   FROM session WHERE parent_id IS NOT NULL"
-                .to_string();
-            let mut params: Vec<String> = Vec::new();
-            if let Some(s) = &session_filter {
-                params.push(s.clone());
-                sql.push_str(&format!(" AND parent_id = ?{}", params.len()));
+            let mut out: Vec<Value> = Vec::new();
+            if let (Some(root), true) = (&session_filter, descendants) {
+                let mut stmt = r.prepare_cached(
+                    "WITH RECURSIVE tree(id) AS ( \
+                        SELECT id FROM session WHERE parent_id = ?1 \
+                        UNION SELECT s.id FROM session s JOIN tree t ON s.parent_id = t.id \
+                     ) SELECT s.id, s.parent_id, s.agent, s.title, s.time_created, s.time_updated \
+                       FROM session s JOIN tree t ON t.id = s.id ORDER BY s.time_created",
+                )?;
+                for x in stmt
+                    .query_map([root], |x| {
+                        Ok(json!({
+                            "id": x.get::<_, String>(0)?,
+                            "parent_id": x.get::<_, String>(1)?,
+                            "agent": x.get::<_, Option<String>>(2)?,
+                            "title": x.get::<_, String>(3)?,
+                            "created": x.get::<_, i64>(4)?,
+                            "updated": x.get::<_, i64>(5)?,
+                        }))
+                    })?
+                    .filter_map(|x| x.ok())
+                {
+                    out.push(x);
+                }
+            } else {
+                let mut sql = "SELECT id, parent_id, agent, title, time_created, time_updated \
+                       FROM session WHERE parent_id IS NOT NULL"
+                    .to_string();
+                let mut params: Vec<String> = Vec::new();
+                if let Some(s) = &session_filter {
+                    params.push(s.clone());
+                    sql.push_str(&format!(" AND parent_id = ?{}", params.len()));
+                }
+                sql.push_str(" ORDER BY time_created");
+                let mut stmt = r.prepare_cached(&sql)?;
+                let p = rusqlite::params_from_iter(params.iter());
+                for x in stmt
+                    .query_map(p, |x| {
+                        Ok(json!({
+                            "id": x.get::<_, String>(0)?,
+                            "parent_id": x.get::<_, String>(1)?,
+                            "agent": x.get::<_, Option<String>>(2)?,
+                            "title": x.get::<_, String>(3)?,
+                            "created": x.get::<_, i64>(4)?,
+                            "updated": x.get::<_, i64>(5)?,
+                        }))
+                    })?
+                    .filter_map(|x| x.ok())
+                {
+                    out.push(x);
+                }
             }
-            sql.push_str(" ORDER BY time_created");
-            let mut stmt = r.prepare_cached(&sql)?;
-            let p = rusqlite::params_from_iter(params.iter());
-            let out: Vec<Value> = stmt
-                .query_map(p, |x| {
-                    Ok(json!({
-                        "id": x.get::<_, String>(0)?,
-                        "parent_id": x.get::<_, String>(1)?,
-                        "agent": x.get::<_, Option<String>>(2)?,
-                        "title": x.get::<_, String>(3)?,
-                        "created": x.get::<_, i64>(4)?,
-                        "updated": x.get::<_, i64>(5)?,
-                    }))
-                })?
-                .filter_map(|x| x.ok())
-                .collect();
             Ok(out)
         })
         .await?;
@@ -677,7 +1002,12 @@ pub async fn job_list(
                 continue;
             }
             let parent = r["parent_id"].as_str().unwrap_or("").to_string();
-            if let Some(want) = &session
+            if let Some(set) = &allowed_sessions {
+                // The subagent's owning session is the parent row itself.
+                if !set.contains(&parent) && !set.contains(r["id"].as_str().unwrap_or("")) {
+                    continue;
+                }
+            } else if let Some(want) = &session
                 && &parent != want
             {
                 continue;
@@ -707,7 +1037,7 @@ pub async fn job_cancel(
     if st.shells.remove(&id) {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if id.starts_with("ses") && ocserve_store::session_exists(&st.db, &id).map_err(internal)? {
+    if id.starts_with("ses") && session_exists_async(&st, &id).await? {
         // Cancel a running prompt on that child session if any.
         crate::goal_loop::cancel_driver(&st, &id);
         if let Some((_gen, handle)) = st.prompt_tasks.lock().remove(&id) {
@@ -783,6 +1113,10 @@ pub async fn mcp_app_call(
             "MCP server \"{server}\" has no tool \"{name}\" its app can call"
         )));
     }
+    // A known server still needs a real session to attribute the call.
+    if !session_exists_async(&st, sid).await? {
+        return Err(session_not_found(sid));
+    }
     let args = body.get("arguments").cloned().unwrap_or(json!({}));
     let namespaced = ocserve_mcp::tool_name(&server, name);
     let hub = hub.expect("checked");
@@ -817,15 +1151,16 @@ pub async fn mcp_app_resource(
             "Expected a string starting with \"ses\"\n  at [\"sessionID\"]",
         ));
     }
-    if !ocserve_store::session_exists(&st.db, sid).map_err(internal)? {
+    // Probed order: the feature gate answers before session/server lookup.
+    if !flag(&st, "mcp_apps") {
+        return Err(mcp_apps_disabled());
+    }
+    if !session_exists_async(&st, sid).await? {
         return Err(session_not_found(sid));
     }
     let known = st.mcp.get().map(|h| h.known(&server)).unwrap_or(false);
     if !known {
         return Err(mcp_server_not_found(&server));
-    }
-    if !flag(&st, "mcp_apps") {
-        return Err(mcp_apps_disabled());
     }
     // No resource protocol client is implemented in ocserve-mcp (tools only);
     // return the reference-shaped ServiceUnavailableError for an unsupported
@@ -848,15 +1183,216 @@ fn parse_model_ref(body: &Value) -> Result<(String, String), HttpError> {
     let Some(model) = body.get("model") else {
         return Err(bad_request("Missing key\n  at [\"model\"]"));
     };
-    let Some(id) = model.get("id").and_then(|v| v.as_str()) else {
-        return Err(bad_request("Missing key\n  at [\"model\"][\"id\"]"));
+    if !model.is_object() {
+        return Err(bad_request("Expected object\n  at [\"model\"]"));
+    }
+    let id = match model.get("id") {
+        None => return Err(bad_request("Missing key\n  at [\"model\"][\"id\"]")),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(bad_request("Expected string\n  at [\"model\"][\"id\"]"));
+        }
     };
-    let Some(pid) = model.get("providerID").and_then(|v| v.as_str()) else {
-        return Err(bad_request("Missing key\n  at [\"model\"][\"providerID\"]"));
+    let pid = match model.get("providerID") {
+        None => {
+            return Err(bad_request("Missing key\n  at [\"model\"][\"providerID\"]"));
+        }
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err(bad_request(
+                "Expected string\n  at [\"model\"][\"providerID\"]",
+            ));
+        }
     };
-    Ok((pid.to_string(), id.to_string()))
+    Ok((pid, id))
 }
 
+fn validate_media_input(capability: &str, body: &Value) -> Result<(), HttpError> {
+    fn bad(path: &str, expected: &str) -> HttpError {
+        bad_request(&format!("{expected}\n  at [\"{path}\"]"))
+    }
+    let str_field = |key: &str, required: bool| -> Result<Option<String>, HttpError> {
+        match body.get(key) {
+            None if required => Err(bad(key, "Missing key")),
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(bad(key, "Expected string")),
+        }
+    };
+    match capability {
+        "speech" => {
+            let text = str_field("text", true)?.unwrap_or_default();
+            if text.is_empty() {
+                return Err(bad_request(
+                    "Expected a value with a length of at least 1\n  at [\"text\"]",
+                ));
+            }
+            for k in ["voice", "format", "language", "instructions"] {
+                let _ = str_field(k, false)?;
+            }
+            if let Some(v) = body.get("speed") {
+                let n = v.as_f64().ok_or_else(|| bad("speed", "Expected number"))?;
+                if n <= 0.0 {
+                    return Err(bad_request(
+                        "Expected a value greater than 0\n  at [\"speed\"]",
+                    ));
+                }
+            }
+        }
+        "transcription" => {
+            let Some(audio) = body.get("audio") else {
+                return Err(bad("audio", "Missing key"));
+            };
+            if !audio.is_object() {
+                return Err(bad("audio", "Expected object"));
+            }
+            let re = "Expected a string matching the RegExp ^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$";
+            match audio.get("data") {
+                None => {
+                    return Err(bad_request("Missing key\n  at [\"audio\"][\"data\"]"));
+                }
+                Some(Value::String(d)) => {
+                    use base64::Engine as _;
+                    if base64::engine::general_purpose::STANDARD.decode(d).is_err() {
+                        return Err(bad_request(&format!("{re}\n  at [\"audio\"][\"data\"]")));
+                    }
+                }
+                Some(_) => {
+                    return Err(bad_request(&format!("{re}\n  at [\"audio\"][\"data\"]")));
+                }
+            }
+            match audio.get("mime") {
+                None => {
+                    return Err(bad_request("Missing key\n  at [\"audio\"][\"mime\"]"));
+                }
+                Some(Value::String(_)) => {}
+                Some(_) => {
+                    return Err(bad_request("Expected string\n  at [\"audio\"][\"mime\"]"));
+                }
+            }
+            if let Some(v) = audio.get("name")
+                && !v.is_string()
+            {
+                return Err(bad("audio.name", "Expected string"));
+            }
+            for k in ["language", "prompt"] {
+                let _ = str_field(k, false)?;
+            }
+            if let Some(t) = body.get("timestamps") {
+                match t.as_str() {
+                    Some("segment") | Some("word") => {}
+                    _ => {
+                        return Err(bad("timestamps", "Expected \"segment\" | \"word\""));
+                    }
+                }
+            }
+        }
+        "video" => {
+            let prompt = str_field("prompt", true)?.unwrap_or_default();
+            if prompt.is_empty() {
+                return Err(bad_request(
+                    "Expected a value with a length of at least 1\n  at [\"prompt\"]",
+                ));
+            }
+            if let Some(d) = body.get("duration") {
+                let n = d
+                    .as_f64()
+                    .ok_or_else(|| bad("duration", "Expected number"))?;
+                if n.fract() != 0.0 {
+                    return Err(bad("duration", "Expected an integer"));
+                }
+                if n <= 0.0 {
+                    return Err(bad_request(
+                        "Expected a value greater than 0\n  at [\"duration\"]",
+                    ));
+                }
+            }
+            if let Some(start) = body.get("start") {
+                validate_gen_file(start, "start")?;
+            }
+            if let Some(end) = body.get("end") {
+                validate_gen_file(end, "end")?;
+            }
+            if let Some(refs) = body.get("references") {
+                let Some(arr) = refs.as_array() else {
+                    return Err(bad("references", "Expected array"));
+                };
+                for (i, r) in arr.iter().enumerate() {
+                    validate_gen_file(r, &format!("references[{i}]"))?;
+                }
+            }
+            if let Some(a) = body.get("aspect") {
+                let ok = match a.as_str() {
+                    Some("auto") => true,
+                    Some(s) => s
+                        .split_once(':')
+                        .is_some_and(|(x, y)| x.parse::<f64>().is_ok() && y.parse::<f64>().is_ok()),
+                    None => false,
+                };
+                if !ok {
+                    return Err(bad_request(
+                        "Expected a string matching template literal parts\n  at [\"aspect\"]",
+                    ));
+                }
+            }
+            if let Some(r) = body.get("resolution")
+                && r.as_str().is_none()
+            {
+                return Err(bad("resolution", "Expected string"));
+            }
+            if let Some(s) = body.get("sound")
+                && !s.is_boolean()
+            {
+                return Err(bad("sound", "Expected boolean"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_gen_file(v: &Value, key: &str) -> Result<(), HttpError> {
+    let at = path_suffix(key);
+    if !v.is_object() {
+        return Err(bad_request(&format!("Expected Generate.File\n  at {at}")));
+    }
+    let re = "Expected a string matching the RegExp ^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$";
+    match v.get("data") {
+        None => {
+            return Err(bad_request(&format!("Missing key\n  at {at}[\"data\"]")));
+        }
+        Some(Value::String(d)) => {
+            use base64::Engine as _;
+            if base64::engine::general_purpose::STANDARD.decode(d).is_err() {
+                return Err(bad_request(&format!("{re}\n  at {at}[\"data\"]")));
+            }
+        }
+        Some(_) => {
+            return Err(bad_request(&format!("{re}\n  at {at}[\"data\"]")));
+        }
+    }
+    match v.get("mime") {
+        None => {
+            return Err(bad_request(&format!("Missing key\n  at {at}[\"mime\"]")));
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => {
+            return Err(bad_request(&format!(
+                "Expected string\n  at {at}[\"mime\"]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn path_suffix(key: &str) -> String {
+    if let Some((name, rest)) = key.split_once('[')
+        && let Some(idx) = rest.strip_suffix(']')
+    {
+        return format!("[\"{name}\"][{idx}]");
+    }
+    format!("[\"{key}\"]")
+}
 fn media_capability_refusal(
     st: &AppState,
     body: &Value,
@@ -871,8 +1407,11 @@ fn media_capability_refusal(
             return Err(bad_request(&format!("Missing key\n  at [\"{k}\"]")));
         }
     }
-    // Resolve against the registry: unknown -> ModelNotFoundError.
-    let known = st.llm.read().endpoints.contains_key(&pid);
+    validate_media_input(capability, body)?;
+    // Resolve against the registry: unknown provider OR model -> ModelNotFoundError.
+    let llm = st.llm.read();
+    let known =
+        llm.endpoints.contains_key(&pid) && llm.limits.contains_key(&(pid.clone(), mid.clone()));
     if !known {
         return Err(not_found_tag(
             "ModelNotFoundError",
@@ -984,11 +1523,38 @@ fn machine_not_found(name: &str) -> HttpError {
     )
 }
 
+/// `Machine.Name` contract: lower-case letters/digits/hyphens, starts with a
+/// letter, 2..=63 chars, and not the reserved `local` name.
+fn machine_name_ok(name: &str) -> bool {
+    let len = name.len();
+    if !(2..=63).contains(&len) || name == "local" {
+        return false;
+    }
+    let b = name.as_bytes();
+    b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn machine_name_invalid(name: &str) -> HttpError {
+    HttpError::TaggedData {
+        status: StatusCode::BAD_REQUEST,
+        tag: "InvalidRequestError",
+        fields: json!({
+            "message": format!(
+                "\"{name}\" is not a machine name. Use lowercase letters, digits and hyphens, starting with a letter, 2 to 63 characters, and not \"local\"."
+            ),
+            "kind": "invalid_name",
+            "field": "name"
+        }),
+    }
+}
+
 fn machine_path_ok(raw: &str) -> bool {
     let Some((name, rest)) = raw.split_once(':') else {
         return false;
     };
-    !name.is_empty() && !name.contains('/') && (rest.starts_with('/') || rest.starts_with("~/"))
+    machine_name_ok(name) && (rest.starts_with('/') || rest.starts_with("~/"))
 }
 
 async fn machine_exists(st: &Arc<AppState>, name: &str) -> Result<bool, HttpError> {
@@ -1015,35 +1581,48 @@ pub async fn machine_create(
     if !flag(&st, "machines") {
         return Err(machine_disabled());
     }
-    let Some(name) = body
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    else {
+    if !body.is_object() {
+        return Err(bad_request("Expected Machine.CreateInput\n  at [\"body\"]"));
+    }
+    let Some(name) = body.get("name") else {
         return Err(bad_request("Missing key\n  at [\"name\"]"));
     };
-    let Some(reach) = body.get("reach").and_then(|v| v.as_array()) else {
+    let Some(name) = name.as_str() else {
+        return Err(bad_request("Expected string\n  at [\"name\"]"));
+    };
+    if !machine_name_ok(name) {
+        return Err(machine_name_invalid(name));
+    }
+    let Some(reach) = body.get("reach") else {
         return Err(bad_request("Missing key\n  at [\"reach\"]"));
     };
-    let reach_ok = !reach.is_empty()
-        && reach.iter().all(|r| {
-            r.get("type").and_then(|t| t.as_str()) == Some("url")
-                && r.get("url").and_then(|u| u.as_str()).is_some()
-        });
-    if !reach_ok {
-        return Err(bad_request("Expected Machine.Reach[]\n  at [\"reach\"]"));
+    let Some(reach) = reach.as_array() else {
+        return Err(bad_request("Expected array\n  at [\"reach\"]"));
+    };
+    for r in reach {
+        let Some(ty) = r.get("type").and_then(|v| v.as_str()) else {
+            return Err(bad_request("Missing key\n  at [\"reach\"][0][\"type\"]"));
+        };
+        if ty != "url" {
+            return Err(bad_request(
+                "Expected \"url\"\n  at [\"reach\"][0][\"type\"]",
+            ));
+        }
+        if !matches!(r.get("url"), Some(Value::String(_))) {
+            return Err(bad_request("Expected string\n  at [\"reach\"][0][\"url\"]"));
+        }
     }
-    let replace = body
-        .get("replace")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !replace && machine_exists(&st, name).await? {
-        return Err(HttpError::TaggedData {
-            status: StatusCode::CONFLICT,
-            tag: "ConflictError",
-            fields: json!({"message": format!("Machine already exists: {name}")}),
-        });
-    }
+    let replace = match body.get("replace") {
+        None => false,
+        Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(bad_request("Expected boolean | null\n  at [\"replace\"]"));
+        }
+    };
+    let _ = replace;
+    // The reference replaces the registry entry on every create (probed:
+    // duplicate name with replace false answered 200).
     let mut reach_out = Value::Array(reach.clone());
     if let Some(arr) = reach_out.as_array_mut() {
         arr.push(json!({"type": "iroh"}));
@@ -1070,7 +1649,7 @@ pub async fn machine_create(
     )
     .await?;
     Ok(Json(json!({
-        "data": {"name": name, "join": join, "expires": expires, "reach": reach}
+        "data": {"name": name, "join": join, "expires": expires, "reach": reach_out}
     })))
 }
 
@@ -1123,10 +1702,33 @@ pub async fn machine_delete(
 pub async fn machine_update(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
-    Json(_body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Result<Json<Value>, HttpError> {
     if !flag(&st, "machines") {
         return Err(machine_disabled());
+    }
+    // Payload schema decodes before the registry lookup (probed 2.6.3:
+    // unknown machine + invalid mode answered the mode error, not 404).
+    if !body.is_object() {
+        return Err(bad_request(
+            "Expected Machine.UpdatePayload\n  at [\"body\"]",
+        ));
+    }
+    if let Some(version) = body.get("version")
+        && !version.is_string()
+    {
+        return Err(bad_request("Expected string\n  at [\"version\"]"));
+    }
+    if let Some(mode) = body.get("mode") {
+        match mode.as_str() {
+            Some("drain") | Some("force") => {}
+            Some(_) => {
+                return Err(bad_request("Expected Machine.UpdateMode\n  at [\"mode\"]"));
+            }
+            None => {
+                return Err(bad_request("Expected Machine.UpdateMode\n  at [\"mode\"]"));
+            }
+        }
     }
     if !machine_exists(&st, &name).await? {
         return Err(machine_not_found(&name));
@@ -1174,11 +1776,68 @@ pub async fn machine_file_read(
     State(st): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, HttpError> {
-    // Read both declared query params here; `ticket` is accepted and then
-    // ignored like the reference (the read still needs a live worker).
-    let _ticket = q.get("ticket").cloned();
-    let _path = q.get("path").cloned();
-    machine_file_list(State(st), Query(q)).await
+    if !flag(&st, "machines") {
+        return Err(machine_disabled());
+    }
+    let Some(raw) = q.get("path").map(String::as_str) else {
+        return Err(bad_query("Missing key\n  at [\"path\"]"));
+    };
+    if !machine_path_ok(raw) {
+        return Err(HttpError::TaggedData {
+            status: StatusCode::BAD_REQUEST,
+            tag: "InvalidRequestError",
+            fields: json!({
+                "message": format!("Not a machine path: {raw:?}. Write <machine>:/… or <machine>:~/…"),
+                "field": "path"
+            }),
+        });
+    }
+    // A supplied ticket is validated before the registry lookup; an absent
+    // one is allowed for an authenticated caller (probed 2.6.3).
+    if let Some(ticket) = q.get("ticket") {
+        let now = now_ms();
+        let ok = issued_ticket_valid(ticket, raw, now);
+        if !ok {
+            return Err(HttpError::TaggedData {
+                status: StatusCode::UNAUTHORIZED,
+                tag: "UnauthorizedError",
+                fields: json!({"message": "File ticket is invalid, expired or for another path"}),
+            });
+        }
+    }
+    let machine = raw.split_once(':').map(|(n, _)| n).unwrap_or("");
+    if !machine_exists(&st, machine).await? {
+        return Err(machine_not_found(machine));
+    }
+    Err(unavailable(
+        machine,
+        &format!("machine {machine} is offline"),
+    ))
+}
+
+// Issued file tickets: bounded in-memory map ticket -> (path, expires_ms).
+fn ticket_map() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (String, i64)>> {
+    static MAP: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<String, (String, i64)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn issue_ticket(path: &str, token: &str, expires: i64) {
+    let mut m = ticket_map().lock();
+    let now = now_ms();
+    m.retain(|_, (_, e)| *e > now);
+    if m.len() >= 1024
+        && let Some(k) = m.keys().next().cloned()
+    {
+        m.remove(&k);
+    }
+    m.insert(token.to_string(), (path.to_string(), expires));
+}
+
+fn issued_ticket_valid(ticket: &str, path: &str, now: i64) -> bool {
+    let m = ticket_map().lock();
+    m.get(ticket).is_some_and(|(p, e)| p == path && *e > now)
 }
 
 /// POST /api/experimental/machine/file/ticket?path= — mint a read URL for a
@@ -1205,20 +1864,23 @@ pub async fn machine_file_ticket(
     }
     let token = ocserve_core::ids::prefixed_id("tk");
     let now = now_ms();
+    let expires = now + 60_000;
+    let ticket = token.trim_start_matches("tk_").to_string();
+    issue_ticket(&raw, &ticket, expires);
     let url = format!(
         "/api/experimental/machine/file/read?path={}&ticket={}",
         url_encode(&raw),
-        token.trim_start_matches("tk_")
+        ticket
     );
     Ok(Json(json!({
-        "data": {"url": url, "expires": now + 60_000}
+        "data": {"url": url, "expires": expires}
     })))
 }
 
 fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -1236,14 +1898,17 @@ fn env_secret_disabled() -> HttpError {
 }
 
 fn secret_row(x: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({
+    let mut v = json!({
         "id": x.get::<_, String>(0)?,
         "name": x.get::<_, String>(1)?,
         "scope": x.get::<_, String>(2)?,
-        "projectID": x.get::<_, Option<String>>(3)?,
         "timeCreated": x.get::<_, i64>(4)?,
         "timeUpdated": x.get::<_, i64>(5)?,
-    }))
+    });
+    if let Some(p) = x.get::<_, Option<String>>(3)? {
+        v["projectID"] = json!(p);
+    }
+    Ok(v)
 }
 
 fn env_name_ok(name: &str) -> bool {
@@ -1263,7 +1928,13 @@ pub async fn secret_list(
     if !flag(&st, "env_secrets") {
         return Err(env_secret_disabled());
     }
-    let scope = q.get("scope").cloned();
+    let scope = match q.get("scope") {
+        None => None,
+        Some(v) if v == "global" || v == "project" => Some(v.clone()),
+        Some(_) => {
+            return Err(bad_query("Expected EnvSecret.Scope\n  at [\"scope\"]"));
+        }
+    };
     let project = q.get("projectID").cloned();
     let rows = blocking(&st, move |db| {
         let r = ocserve_store::pragma::open_reader(db)?;
@@ -1275,9 +1946,16 @@ pub async fn secret_list(
             params.push(s.clone());
             sql.push_str(&format!(" AND scope = ?{}", params.len()));
         }
-        if let Some(p) = &project {
+        // projectID includes the project's secrets alongside globals unless
+        // scope narrows the answer (probed list with projectID returned both).
+        if let Some(p) = &project
+            && scope.as_deref() != Some("global")
+        {
             params.push(p.clone());
-            sql.push_str(&format!(" AND project_id = ?{}", params.len()));
+            let i = params.len();
+            sql.push_str(&format!(
+                " AND (scope = 'global' OR (scope = 'project' AND project_id = ?{i}))"
+            ));
         }
         sql.push_str(" ORDER BY time_created");
         let mut stmt = r.prepare_cached(&sql)?;
@@ -1303,6 +1981,11 @@ pub async fn secret_put(
     let Some(name) = body.get("name").and_then(|v| v.as_str()) else {
         return Err(bad_request("Missing key\n  at [\"name\"]"));
     };
+    if name.len() > 128 {
+        return Err(bad_request(
+            "Expected a value with a length of at most 128\n  at [\"name\"]",
+        ));
+    }
     if !env_name_ok(name) {
         return Err(bad_request(
             "Expected a string matching the RegExp ^[A-Z_][A-Z0-9_]*$\n  at [\"name\"]",
@@ -1311,9 +1994,14 @@ pub async fn secret_put(
     let Some(value) = body.get("value").and_then(|v| v.as_str()) else {
         return Err(bad_request("Missing key\n  at [\"value\"]"));
     };
-    if value.is_empty() || value.len() > 65536 {
+    if value.is_empty() {
         return Err(bad_request(
-            "Expected a non-empty string (max 65536) at [\"value\"]",
+            "Expected a value with a length of at least 1\n  at [\"value\"]",
+        ));
+    }
+    if value.len() > 65536 {
+        return Err(bad_request(
+            "Expected a value with a length of at most 65536\n  at [\"value\"]",
         ));
     }
     let Some(scope) = body.get("scope").and_then(|v| v.as_str()) else {
@@ -1322,12 +2010,34 @@ pub async fn secret_put(
     if scope != "global" && scope != "project" {
         return Err(bad_request("Expected EnvSecret.Scope\n  at [\"scope\"]"));
     }
-    let project = body
-        .get("projectID")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    let project = match body.get("projectID") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(bad_request("Expected string\n  at [\"projectID\"]"));
+        }
+    };
+    if scope == "global" && project.is_some() {
+        return Err(HttpError::TaggedData {
+            status: StatusCode::BAD_REQUEST,
+            tag: "InvalidRequestError",
+            fields: json!({
+                "message": "projectID must be omitted for global secrets",
+                "kind": "env_secret_invalid",
+                "field": "projectID"
+            }),
+        });
+    }
     if scope == "project" && project.is_none() {
-        return Err(bad_request("Missing key\n  at [\"projectID\"]"));
+        return Err(HttpError::TaggedData {
+            status: StatusCode::BAD_REQUEST,
+            tag: "InvalidRequestError",
+            fields: json!({
+                "message": "projectID is required for project-scoped secrets",
+                "kind": "env_secret_invalid",
+                "field": "projectID"
+            }),
+        });
     }
     if scope == "project" {
         let pid = project.clone().unwrap_or_default();
@@ -1401,11 +2111,14 @@ pub async fn secret_put(
         }],
     )
     .await?;
-    Ok(Json(json!({"data": {
+    let mut data = json!({
         "id": id, "name": name, "scope": scope,
-        "projectID": project,
         "timeCreated": created, "timeUpdated": now,
-    }})))
+    });
+    if let Some(p) = &project {
+        data["projectID"] = json!(p);
+    }
+    Ok(Json(json!({"data": data})))
 }
 
 /// DELETE /api/experimental/secret?name=&scope=&projectID=.
@@ -1431,6 +2144,28 @@ pub async fn secret_delete(
         return Err(bad_query("Expected EnvSecret.Scope\n  at [\"scope\"]"));
     }
     let project = q.get("projectID").cloned();
+    if scope == "global" && project.is_some() {
+        return Err(HttpError::TaggedData {
+            status: StatusCode::BAD_REQUEST,
+            tag: "InvalidRequestError",
+            fields: json!({
+                "message": "projectID must be omitted for global secrets",
+                "kind": "env_secret_invalid",
+                "field": "projectID"
+            }),
+        });
+    }
+    if scope == "project" && project.is_none() {
+        return Err(HttpError::TaggedData {
+            status: StatusCode::BAD_REQUEST,
+            tag: "InvalidRequestError",
+            fields: json!({
+                "message": "projectID is required for project-scoped secrets",
+                "kind": "env_secret_invalid",
+                "field": "projectID"
+            }),
+        });
+    }
     let (name, scope) = (name.clone(), scope.clone());
     write_ops(
         &st,
